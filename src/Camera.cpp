@@ -157,6 +157,25 @@ namespace
     constexpr Types::U32 CSID165_PATH_CONFIG[] = { 0x200, 0x300, 0x400, 0x500, 0x700 };
 #endif
 
+#if defined(DM2Q_SOC_YUPIK)
+    // The camera processor of the M52 is a Cortex-A5 (cam_a5_hw_info in camera.ko, on the a5_sierra registers): interrupts at
+    // 0x10 to 0x1c, the doorbell at 0x30 and the message interface from 0x40, in one block.
+    constexpr Types::U32 ICP_CSR_FW_VERSION = 0x44;
+    constexpr Types::U32 ICP_CSR_INIT_REQUEST = 0x48;
+    constexpr Types::U32 ICP_CSR_INIT_RESPONSE = 0x4C;
+    constexpr Types::U32 ICP_CSR_QTBL_PTR = 0x58;
+    constexpr Types::U32 ICP_FIRMWARE_VERSION = 0x02000000u;
+    constexpr Types::U32 ICP_INIT_SUCCESS = 1;
+    constexpr Types::U32 ICP_A5_INTERRUPT_CLEAR = 0x18;
+    constexpr Types::U32 ICP_A5_DOORBELL = 0x30;
+    constexpr Types::U32 ICP_CIRQ_CLEAR = 0;
+    constexpr Types::U32 ICP_CIRQ_STATUS = 0x1C;
+    constexpr Types::U32 ICP_CIRQ_CMD = 0;
+    constexpr Types::U32 ICP_CIRQ_HOST_DOORBELL = 0;
+    constexpr Types::U32 ICP_CIRQ_CLEAR_CMD = 0;
+    constexpr Types::U32 ICP_IRQ_TO_HOST = 1u << 0;
+    constexpr Types::U32 ICP_STREAM_ID = 0x2000; // msm_cam_smmu_icp
+#else
     constexpr Types::U32 ICP_CSR_FW_VERSION = 0x24;
     constexpr Types::U32 ICP_CSR_INIT_REQUEST = 0x28;
     constexpr Types::U32 ICP_CSR_INIT_RESPONSE = 0x2C;
@@ -170,6 +189,7 @@ namespace
     constexpr Types::U32 ICP_CIRQ_CLEAR_CMD = 1u << 1;
     constexpr Types::U32 ICP_IRQ_TO_HOST = 1u << 2;
     constexpr Types::U32 ICP_STREAM_ID = 0x1800;
+#endif
     constexpr Types::U64 IOVA_PAGE_BYTES = 0x1000;
 
     constexpr Types::U32 QTBL_HEADER_BYTES = 24;
@@ -240,7 +260,11 @@ namespace
         Csid,
         Ife,
         Csid165,
-        Ife165
+        Ife165,
+        IcpA5,
+        Lrme,
+        JpegEncoder,
+        JpegScaler
     };
 
     struct BlockSpec
@@ -254,17 +278,16 @@ namespace
 
     const BlockSpec BLOCKS[] = {
 #if defined(DM2Q_SOC_YUPIK)
-        // The M52's blocks (devicetree). Its image pipeline is another generation than the S23's, so the ICP is plain
-        // registers until it is modelled.
+        // The M52's blocks (devicetree). Its image pipeline is another generation than the S23's.
         { "cam_icp_qgic", 0x0AC00000ull, 0x6000, Kind::Generic, NO_INTERRUPT },
-        { "cam_icp_sierra", 0x0AC10000ull, 0x8000, Kind::Generic, NO_INTERRUPT },
+        { "cam_icp_sierra", 0x0AC10000ull, 0x8000, Kind::IcpA5, 463 },
         { "cam_icp_csr", 0x0AC18000ull, 0x3000, Kind::Generic, NO_INTERRUPT },
         { "cam_cpas_cdm0", 0x0AC48000ull, 0x1000, Kind::Cdm, 461 },
         { "cam_cci0", 0x0AC4A000ull, 0x1000, Kind::Cci, 460 },
         { "cam_cci1", 0x0AC4B000ull, 0x1000, Kind::Cci, 271 },
-        { "cam_jpeg_enc0", 0x0AC4E000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
-        { "cam_jpeg_dma0", 0x0AC52000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
-        { "cam_lrme", 0x0AC6B000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_jpeg_enc0", 0x0AC4E000ull, 0x4000, Kind::JpegEncoder, 474 },
+        { "cam_jpeg_dma0", 0x0AC52000ull, 0x4000, Kind::JpegScaler, 475 },
+        { "cam_lrme", 0x0AC6B000ull, 0x1000, Kind::Lrme, 476 },
         { "cam_bps", 0x0AC6F000ull, 0x8000, Kind::Generic, NO_INTERRUPT },
         { "cam_ipe0", 0x0AC87000ull, 0xA000, Kind::Generic, NO_INTERRUPT },
         { "cam_ife0", 0x0ACAF000ull, 0x4000, Kind::Ife165, 465 },
@@ -384,6 +407,7 @@ namespace
         if (block.spec->kind == Kind::Cdm) Word(block, CDM_HW_VERSION) = Camera::CDM_HW_VERSION;
         if (block.spec->kind == Kind::IcpCsr) Word(block, ICP_CSR_FW_VERSION) = ICP_FIRMWARE_VERSION;
 #if defined(DM2Q_SOC_YUPIK)
+        if (block.spec->kind == Kind::IcpA5) Word(block, ICP_CSR_FW_VERSION) = ICP_FIRMWARE_VERSION;
         if (block.spec->kind == Kind::Csid165) Word(block, CSID165_HW_VERSION) = CSID165_HW_VERSION_VALUE;
 #endif
     }
@@ -519,8 +543,13 @@ namespace
 
     void IcpDoorbell()
     {
+#if defined(DM2Q_SOC_YUPIK)
+        Block* csr = FindBlock(Kind::IcpA5);
+        Block* cirq = csr;
+#else
         Block* csr = FindBlock(Kind::IcpCsr);
         Block* cirq = FindBlock(Kind::IcpCirq);
+#endif
 
         if (!csr || !cirq || Word(*csr, ICP_CSR_INIT_RESPONSE) != ICP_INIT_SUCCESS) return;
 
@@ -582,11 +611,43 @@ namespace
         }
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    // The sensors of the M52: bus address, identity register and value of each com.samsung.sensormodule.*.bin of its firmware.
+    // cam_sensor_match_id in the kernel only accepts the camera when this read answers what the module file says.
+    struct SensorIdentity
+    {
+        Types::U32 cci;
+        Types::U32 sid;
+        Types::U32 address;
+        Types::U8 high;
+        Types::U8 low;
+    };
+
+    constexpr SensorIdentity SENSOR_IDENTITIES[] = {
+        { 0, 0x2D, 0x0000, 0x73, 0x09 }, // main: Samsung S5KGW3
+        { 1, 0x1A, 0x0016, 0x06, 0x16 }, // front: Sony IMX616
+        { 1, 0x10, 0x0016, 0x02, 0x58 }, // ultra wide: Sony IMX258
+        { 1, 0x3F, 0xF0F1, 0x35, 0x40 }, // macro: GC5035
+    };
+#endif
+
     CciSlave& SlaveFor(Block& block, Types::U32 master, Types::U32 sid)
     {
         CciSlave& slave = block.cci.slaves[(master << 8) | sid];
 
-        if (slave.memory.empty()) slave.memory.assign(CCI_SLAVE_BYTES, 0);
+        if (!slave.memory.empty()) return slave;
+
+        slave.memory.assign(CCI_SLAVE_BYTES, 0);
+
+#if defined(DM2Q_SOC_YUPIK)
+        for (const SensorIdentity& sensor : SENSOR_IDENTITIES)
+        {
+            if (sensor.cci != block.cci.index || sensor.sid != sid) continue;
+
+            slave.memory[sensor.address] = sensor.high;
+            slave.memory[sensor.address + 1] = sensor.low;
+        }
+#endif
 
         return slave;
     }
@@ -1203,6 +1264,50 @@ namespace
     }
 
 #if defined(DM2Q_SOC_YUPIK)
+    // Blocks whose driver resets them and waits for the interrupt, and that do no work yet.
+    struct ResetLayout
+    {
+        Kind kind;
+        Types::U32 command;
+        Types::U32 status;
+        Types::U32 clear;
+        Types::U32 done;
+    };
+
+    constexpr ResetLayout RESET_LAYOUTS[] = {
+        { Kind::Lrme, 0x908, 0x90C, 0x914, 1u << 0 },        // cam_lrme10_hw_info
+        { Kind::JpegEncoder, 0x008, 0x020, 0x01C, 1u << 28 }, // cam_jpeg_enc_165_hw_info
+        { Kind::JpegScaler, 0x008, 0x010, 0x014, 1u << 10 },  // cam_jpeg_dma_165_hw_info
+    };
+
+    void ResetOnlyWrite(Block& block, Types::U64 offset, Types::U32 value)
+    {
+        for (const ResetLayout& layout : RESET_LAYOUTS)
+        {
+            if (layout.kind != block.spec->kind) continue;
+            if (offset == layout.status) return;
+
+            Word(block, offset) = value;
+
+            if (offset == layout.clear) Word(block, layout.status) &= ~value;
+            if (offset != layout.command || value == 0) return;
+
+            Word(block, layout.status) |= layout.done;
+            Raise(block);
+            return;
+        }
+    }
+
+    void IcpA5Write(Block& block, Types::U64 offset, Types::U32 value)
+    {
+        if (offset == ICP_CIRQ_STATUS) return;
+
+        IcpCsrWrite(block, offset, value);
+
+        if (offset == ICP_A5_INTERRUPT_CLEAR) Word(block, ICP_CIRQ_STATUS) &= ~value;
+        if (offset == ICP_A5_DOORBELL && value != 0) IcpDoorbell();
+    }
+
     void Ife165Raise(Block& block, Types::U32 bits)
     {
         const Types::U32 raised = bits & Word(block, IFE165_TOP_MASK_0);
@@ -1298,9 +1403,17 @@ namespace
 #if defined(DM2Q_SOC_YUPIK)
             case Kind::Csid165: Csid165Write(block, aligned, word); return;
             case Kind::Ife165: Ife165Write(block, aligned, word); return;
+            case Kind::IcpA5: IcpA5Write(block, aligned, word); return;
+            case Kind::Lrme:
+            case Kind::JpegEncoder:
+            case Kind::JpegScaler: ResetOnlyWrite(block, aligned, word); return;
 #else
             case Kind::Csid165:
             case Kind::Ife165:
+            case Kind::IcpA5:
+            case Kind::Lrme:
+            case Kind::JpegEncoder:
+            case Kind::JpegScaler:
 #endif
             case Kind::Generic: break;
         }

@@ -48,8 +48,10 @@ What does not work yet:
 
 - Wi-Fi: the driver loads and then fails when it wakes from suspend.
 - Sound: the sound card registers, but no playback has been seen.
-- Camera: its service keeps restarting.
-- No modem (calls, SIM, mobile data), fingerprint reader, NFC or GPS.
+- Hardware video decoding: apps use the processor instead.
+
+Left out on purpose, since this runs on a PC: the cameras take no pictures. There is no modem either (calls, SIM, mobile
+data), fingerprint reader, NFC or GPS.
 
 To build the .exe yourself, use an MSYS2 UCRT64 shell with the packages listed under
 [Get dm2q-emu.exe](#get-dm2q-emuexe):
