@@ -73,7 +73,7 @@ def find_pid(title):
 
 
 def load_symbols(exe):
-    nm = "D:/msys64/ucrt64/bin/nm.exe"
+    nm = "nm"
     out = subprocess.run([nm, "--defined-only", "-C", exe], capture_output=True, text=True, errors="replace").stdout
     symbols = []
     for line in out.splitlines():
@@ -82,7 +82,7 @@ def load_symbols(exe):
             symbols.append((int(parts[0], 16), parts[2]))
     symbols.sort()
     image_base = 0x140000000
-    header = subprocess.run(["D:/msys64/ucrt64/bin/objdump.exe", "-p", exe], capture_output=True, text=True).stdout
+    header = subprocess.run(["objdump", "-p", exe], capture_output=True, text=True).stdout
     for line in header.splitlines():
         if line.startswith("ImageBase"):
             image_base = int(line.split()[1], 16)

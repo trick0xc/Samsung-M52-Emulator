@@ -10,8 +10,8 @@ which has a Qualcomm Snapdragon 8 Gen 2 (SM8550, "Kalama").
 
 This emulator runs on Apple silicon Macs (arm64) and runs the unmodified stock firmware.
 It specifically does not modify the rom and rather emulates every needed hardware device.
-An experimental Windows build runs on the software interpreter instead; see
-[Windows (experimental)](#windows-experimental).
+An experimental Windows build runs without it; see
+[Galaxy S23+ on Windows (experimental)](#galaxy-s23-on-windows-experimental).
 
 ## Galaxy M52 5G on Windows
 
@@ -162,12 +162,14 @@ adb connect 127.0.0.1:5555
 
 Accept the "Allow USB debugging?" prompt on the emulated screen.
 
-## Windows (experimental)
+## Galaxy S23+ on Windows (experimental)
+
+For the Galaxy M52 5G see [above](#galaxy-m52-5g-on-windows).
 
 The Windows build runs the same emulator without Apple's Hypervisor.framework. Windows has no
-hypervisor for ARM64 guests, so the whole guest runs on the software interpreter (every guest
-core is time-sliced on one host thread) and the GPU model draws with its software rasteriser.
-It is far slower than the Mac build.
+hypervisor for ARM64 guests, so the guest's code is translated to x86-64, with an interpreter for
+the rest, and the GPU model draws through OpenGL. `DM2Q_PARALLEL=1` gives each guest core its own
+thread. It is slower than the Mac build.
 
 The launchers boot the stock firmware with Samsung RKP and ARM32 userspace, as on the Mac. On
 the interpreter, `--samsung-rkp` starts the kernel at EL1 and the emulator answers its HVC calls
@@ -181,7 +183,6 @@ the port stands and what comes next.
 Not available on Windows yet:
 
 - Hardware video decoding (VideoToolbox) and the Metal GPU backend.
-- Live snapshots (`dm2q-ctl.py --snapshot`), which need the hypervisor backend.
 - `--control FIFO` and `--console-input FIFO`: Windows has no FIFOs. Use
   `--control-socket tcp:PORT` for control.
 
