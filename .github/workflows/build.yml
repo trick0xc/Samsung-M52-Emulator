@@ -1,0 +1,77 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (MSYS2 UCRT64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            python
+
+      - name: Build
+        # Generic x86-64 code: the .exe runs on other CPUs than this runner's.
+        run: sh tools/windows/build.sh -DDM2Q_NATIVE_CPU=OFF
+
+      - name: Smoke test (MSYS2)
+        run: python3 tools/smoke-test.py build-windows/dm2q-emu.exe --window
+
+      - name: CPU modes test (Samsung RKP and AArch32 user mode)
+        run: python3 tools/test-cpu-modes.py build-windows/dm2q-emu.exe
+
+      - name: Upload dm2q-emu.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: dm2q-emu-windows-x64
+          path: build-windows/dm2q-emu.exe
+          if-no-files-found: error
+
+      # The rest repeats the setup without MSYS2: Windows Python and Windows PowerShell 5.1.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: PowerShell setup
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\windows\setup.ps1
+
+      # Both use the Python setup.ps1 chose (and installed lz4 into), as a user's commands would.
+      - name: Firmware builder archive test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          . .\tools\windows\Common.ps1
+          Invoke-Python (Find-Python) @("tools\test-build-firmware.py")
+          exit $LASTEXITCODE
+
+      - name: Smoke test (PowerShell launcher)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          . .\tools\windows\Common.ps1
+          Invoke-Python (Find-Python) @("tools\smoke-test.py", "build-windows\dm2q-emu.exe", "--launcher")
+          exit $LASTEXITCODE
