@@ -990,7 +990,7 @@ def build_m52(arguments, work):
 
 
 def write_checksums(output, names):
-    with open(os.path.join(output, "SHA256SUMS"), "w") as handle:
+    with open(os.path.join(output, "SHA256SUMS"), "w", newline="\n") as handle:
         for name in names:
             handle.write("%s  %s\n" % (sha256_file(os.path.join(output, name)), name))
 
