@@ -68,6 +68,8 @@ namespace WlanFw
     void HandleCopyEngine(Types::U32 ce, const Types::U8* data, Types::U32 length);
     bool SendService(Types::U32 service, const Types::U8* payload, Types::U32 length);
     void SendHtcMessage(Types::U16 id);
+    // The host left its suspend without a command for it.
+    void HostAwake();
     void Service(Types::U64 periods);
     // How many service periods from now the firmware next acts by itself; false when nothing is scheduled.
     bool NextWork(Types::U64& periods);

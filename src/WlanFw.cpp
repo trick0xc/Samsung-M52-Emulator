@@ -26,6 +26,8 @@ namespace
     constexpr Types::U16 MSG_FW_INIT_DONE_IND = 0x38;
     constexpr Types::U16 MSG_M3_INFO = 0x3C;
     constexpr Types::U16 MSG_CAL_DONE_IND = 0x3E;
+    constexpr Types::U16 MSG_GET_INFO = 0x4A;
+    constexpr Types::U16 MSG_RESPOND_GET_INFO_IND = 0x4B;
     constexpr Types::U16 MSG_DEVICE_INFO = 0x4C;
 
     // Fields of the board file download, and of the registration for indications, numbered as in the M52's wlfw_*_msg_v01_ei.
@@ -114,6 +116,8 @@ namespace
     };
 
     Firmware gFirmware = {};
+    // While a command that came over QMI runs, its events are collected here instead of going to the copy engine.
+    std::vector<std::vector<Types::U8>>* gQmiEvents = nullptr;
 
     void Send(Types::U32 node, Types::U32 port, Qmi::Message& message)
     {
@@ -184,6 +188,46 @@ namespace
         Qmi::AddU32(message, 0x11, static_cast<Types::U32>(SocMap::WLAN_BAR_SIZE));
         Qmi::AddU64(message, 0x12, POWER_STATE_ADDRESS);
         Qmi::AddU32(message, 0x13, POWER_STATE_BYTES);
+    }
+
+    // While its bus is suspended the driver sends the statistics requests over QMI (wmi_unified_cmd_send_over_qmi): a whole WMI
+    // command in, and the WMI events that answer it out, one indication each.
+    void RunQmiCommand(Types::U32 node, Types::U32 port, const Types::U8* payload, Types::U32 length)
+    {
+        const Types::U8* value = nullptr;
+        Types::U16 valueLength = 0;
+        Types::U8 type = 0;
+        Types::U16 bytes = 0;
+
+        if (!gFirmware.htcStarted || !Qmi::FindTlv(payload, length, 0x02, value, valueLength) || valueLength < sizeof(bytes)) return;
+
+        Qmi::TlvU8(payload, length, 0x01, type);
+        std::memcpy(&bytes, value, sizeof(bytes));
+
+        if (bytes > valueLength - sizeof(bytes)) return;
+
+        std::vector<std::vector<Types::U8>> events;
+
+        gQmiEvents = &events;
+        WlanWmi::HandleCommand(value + sizeof(bytes), bytes);
+        gQmiEvents = nullptr;
+
+        for (Types::U32 index = 0; index < events.size(); ++index)
+        {
+            const Types::U16 size = static_cast<Types::U16>(events[index].size());
+            std::vector<Types::U8> data(sizeof(size));
+
+            std::memcpy(data.data(), &size, sizeof(size));
+            data.insert(data.end(), events[index].begin(), events[index].end());
+
+            Qmi::Message message;
+            Qmi::Begin(message, Qmi::TYPE_INDICATION, 0, MSG_RESPOND_GET_INFO_IND);
+            Qmi::AddBytes(message, 0x01, data.data(), static_cast<Types::U32>(data.size()));
+            Qmi::AddU8(message, 0x10, type);
+            Qmi::AddU8(message, 0x11, index + 1 == events.size() ? 1 : 0);
+            Qmi::AddU32(message, 0x12, index);
+            Send(node, port, message);
+        }
     }
 
     // The board files come in segments: the regulatory database first, then the board data, whose last segment starts the
@@ -495,6 +539,14 @@ void WlanFw::HandleQmi(Types::U32 port, Types::U32 sourceNode, Types::U32 source
         return;
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    if (header.message == MSG_GET_INFO)
+    {
+        RunQmiCommand(sourceNode, sourcePort, payload, length);
+        return;
+    }
+#endif
+
     if (header.message == MSG_BDF_DOWNLOAD)
     {
         ++gFirmware.bdfSegments;
@@ -569,6 +621,12 @@ void WlanFw::HandleCopyEngine(Types::U32 ce, const Types::U8* data, Types::U32 l
 
 bool WlanFw::SendService(Types::U32 service, const Types::U8* payload, Types::U32 length)
 {
+    if (gQmiEvents && service == SERVICE_WMI_CONTROL)
+    {
+        gQmiEvents->emplace_back(payload, payload + length);
+        return true;
+    }
+
     for (Types::U32 endpoint = 1; endpoint < MAX_ENDPOINTS; ++endpoint)
     {
         if (!gFirmware.endpoints[endpoint].used || gFirmware.endpoints[endpoint].service != service) continue;
@@ -588,6 +646,11 @@ void WlanFw::SendHtcMessage(Types::U16 id)
     ReturnCredits();
     std::memcpy(message, &id, 2);
     SendControl(message, sizeof(message));
+}
+
+void WlanFw::HostAwake()
+{
+    if (gFirmware.htcStarted) WlanWmi::HostAwake();
 }
 
 void WlanFw::Service(Types::U64 periods)

@@ -794,7 +794,7 @@ namespace
         Send(event);
     }
 
-    void SendHostAwake()
+    void SendHostAwakeEvent()
     {
         Types::U32 fixed[WOW_EVENT_WORDS] = {};
 
@@ -886,7 +886,7 @@ void WlanWmi::HandleCommand(const Types::U8* data, Types::U32 length)
         // The driver suspends its bus with the wake-up filters armed while a station is connected, and then waits for the same
         // answer as a plain suspend.
         case COMMAND_WOW_ENABLE: WlanFw::SendHtcMessage(HTC_SUSPEND_COMPLETE); return;
-        case COMMAND_WOW_HOST_WAKEUP: SendHostAwake(); return;
+        case COMMAND_WOW_HOST_WAKEUP: SendHostAwakeEvent(); return;
 #if defined(DM2Q_SOC_YUPIK)
         case COMMAND_SET_CURRENT_COUNTRY: SetCountry(Word(tlvs, tlvBytes, 2)); return;
         case COMMAND_SET_INIT_COUNTRY:
@@ -894,6 +894,11 @@ void WlanWmi::HandleCommand(const Types::U8* data, Types::U32 length)
             return;
 #endif
     }
+}
+
+void WlanWmi::HostAwake()
+{
+    SendHostAwakeEvent();
 }
 
 bool WlanWmi::NextWork(Types::U64& periods)

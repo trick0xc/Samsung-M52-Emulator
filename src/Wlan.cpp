@@ -35,6 +35,8 @@ namespace
     constexpr Types::U32 STATE_VERSION = 3;
     constexpr Types::U64 POLL_NANOS = 2000000;
     constexpr Types::U64 NETWORK_WAIT_NANOS = 5000000;
+    constexpr Types::U32 MESSAGE_POWER_SAVE_EXIT = 2;
+    constexpr Types::U32 MESSAGE_RECOVERY = 3;
     constexpr Types::U32 MESSAGE_ENDPOINT_SLEEP = 6;
     constexpr Types::U32 MESSAGE_ENDPOINT_WAKE = 7;
 #else
@@ -468,8 +470,9 @@ namespace
     }
 
     // The driver's half of the smp2p link carries one word named "wlan": a message in the low half and a sequence number in the
-    // high one (icnss_prevent_l1, icnss_allow_l1). Before it touches a register from a sleeping state it asks for the bus endpoint
-    // to be woken, and polls for that.
+    // high one. To resume from its wake-on-wireless suspend the driver sends no command, only the message to leave power save
+    // (target_if_pmo_psoc_send_host_wakeup_ind, icnss_exit_power_save), and waits for the firmware's event. Before it touches a
+    // register from a sleeping state it asks for the bus endpoint to be woken (icnss_prevent_l1, icnss_allow_l1), and polls for that.
     void SubsystemSignal(void* context, Types::U32 clientId, Types::U32 signalId)
     {
         if (clientId != Smem::WPSS_IPCC_CLIENT || signalId != Smem::WPSS_SMP2P_SIGNAL || !gChip->linkUp) return;
@@ -487,6 +490,8 @@ namespace
 
             const Types::U32 message = Smem::ReadWord(entry + Smem::SMP2P_ENTRY_NAME_BYTES) & 0xFFFF;
 
+            if (message == MESSAGE_POWER_SAVE_EXIT) WlanFw::HostAwake();
+            if (message == MESSAGE_RECOVERY) LOG_WARN(Log::Category::Device, "wlan: the driver gave up on the firmware and wants it restarted (not modelled)");
             if (message != MESSAGE_ENDPOINT_SLEEP && message != MESSAGE_ENDPOINT_WAKE) return;
 
             const Types::U32 awake = message == MESSAGE_ENDPOINT_WAKE ? 1 : 0;
