@@ -253,7 +253,7 @@ namespace Machine
     static constexpr Types::U64 ADB_DEVICETREE_SLACK = 2048;
     static constexpr Types::U32 GIC_SPI_INTERRUPT_TYPE = 0;
     static constexpr Types::U32 GIC_LEVEL_HIGH_TRIGGER = 4;
-    static constexpr Types::U32 PATH_DELETION_COUNT = 37;
+    static constexpr Types::U32 PATH_DELETION_COUNT = 40;
     static constexpr Types::U32 NODE_ADDITION_COUNT = 3;
     static constexpr Types::U32 PROPERTY_LINK_COUNT = 1;
     static constexpr Types::U32 MAX_ADDED_PROPERTIES = 4;
