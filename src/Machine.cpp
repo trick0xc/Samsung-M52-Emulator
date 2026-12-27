@@ -209,7 +209,11 @@ static const PathDeletion PATH_DELETIONS[Machine::PATH_DELETION_COUNT] = {
     { "/soc/qcom,ipa@3e00000/ipa_smmu_ap", Machine::COMPATIBLE_PROPERTY },
     { "/soc/qcom,ipa@3e00000/ipa_smmu_wlan", Machine::COMPATIBLE_PROPERTY },
     { "/soc/qcom,ipa@3e00000/ipa_smmu_uc", Machine::COMPATIBLE_PROPERTY },
-    { "/soc/qcom,ipa@3e00000/ipa_smmu_11ad", Machine::COMPATIBLE_PROPERTY }
+    { "/soc/qcom,ipa@3e00000/ipa_smmu_11ad", Machine::COMPATIBLE_PROPERTY },
+    // Chips of the M52 that a computer has nothing to stand in for: NFC and the fingerprint reader.
+    { "/soc/i2c@a84000/nq@28", Machine::COMPATIBLE_PROPERTY },
+    { "/soc/i2c@a84000/sec-nfc@27", Machine::COMPATIBLE_PROPERTY },
+    { "/samsung_mobile_device/etspi-spi@0", Machine::COMPATIBLE_PROPERTY }
 };
 
 static const NodeAddition NODE_ADDITIONS[Machine::NODE_ADDITION_COUNT] = {

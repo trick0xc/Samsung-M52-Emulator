@@ -27,6 +27,8 @@ namespace Qca6490
     static constexpr Types::U8 EDL_PATCH_VERSION = 0x19;
     static constexpr Types::U8 EDL_TLV_DOWNLOAD = 0x1E;
     static constexpr Types::U8 EDL_BUILD_INFO = 0x20;
+    // PatchDLManager::PatchConfigReq of the M52's Bluetooth HAL: 5 bytes, answered with a status (HandleEdlCmdResEvt).
+    static constexpr Types::U8 EDL_PATCH_CONFIG = 0x28;
     static constexpr Types::U8 EDL_BOARD_ID = 0x23;
 
     static constexpr Types::U8 TLV_TYPE_PATCH = 1;

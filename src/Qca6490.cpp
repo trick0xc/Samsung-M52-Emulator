@@ -265,6 +265,10 @@ static void EdlPatchCommand(const Types::U8* parameters, Types::U8 length)
                 VendorComplete(Qca6490::OPCODE_EDL_PATCH, reply, 3 + labelLength);
             }
             return;
+        case Qca6490::EDL_PATCH_CONFIG:
+            reply[1] = Qca6490::EDL_PATCH_CONFIG;
+            VendorComplete(Qca6490::OPCODE_EDL_PATCH, reply, 2);
+            return;
         default:
             break;
     }
