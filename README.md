@@ -41,17 +41,21 @@ The first boot is the long one: Android compiles its apps, as a new phone does. 
 saves the phone, and the next launch opens it where it was. `-ColdBoot` restarts it instead. The mouse
 is the touchscreen, `P` is the power key, and Page Up and Page Down are the volume keys.
 
-What works: boot to the setup wizard, display, touch, GPU through the PC's graphics
-card, encrypted storage, keymaster, battery and charger, save and resume.
+What works: boot to the setup wizard, display, touch, GPU through the PC's graphics card, sound on the
+PC's speakers, encrypted storage, keymaster, battery and charger, save and resume.
 
-What does not work yet:
+What does not work yet, or has not been confirmed:
 
-- Wi-Fi: the driver loads and then fails when it wakes from suspend.
-- Sound: the sound card registers, but no playback has been seen.
+- Wi-Fi: the driver starts and stops cleanly. Joining a network has not been tried since that was fixed.
+- Bluetooth: its service crashes when it starts. A fix waits for a test in the `bluetooth-nfc` branch.
 - Hardware video decoding.
+- Sound breaks up while the phone is busy, above all right after the first boot.
 
 Left out on purpose, since this runs on a PC: the cameras take no pictures. There is no modem either (calls, SIM, mobile
 data), fingerprint reader, NFC or GPS.
+
+[docs/M52-pendencias.md](docs/M52-pendencias.md) lists what is left and how to go on, and
+[docs/M52-notas-tecnicas.md](docs/M52-notas-tecnicas.md) what is known about the hardware (both in Portuguese).
 
 To build the .exe yourself, use an MSYS2 UCRT64 shell with the packages listed under
 [Get dm2q-emu.exe](#get-dm2q-emuexe):
@@ -60,7 +64,7 @@ To build the .exe yourself, use an MSYS2 UCRT64 shell with the packages listed u
 sh tools/windows/build.sh
 ```
 
-`tools/windows/build-pgo.sh` makes a faster one, trained on the M52's own boot.
+`tools/windows/build-pgo.sh` makes one about 3% faster, trained on the M52's own boot.
 
 ## Highlights
 

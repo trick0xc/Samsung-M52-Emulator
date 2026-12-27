@@ -2,9 +2,11 @@
 # Profile-guided build of the M52 (yupik) emulator: instrument, train on the M52 kernel boot, rebuild with the profile.
 # Run from the MSYS2 UCRT64 shell at the repository root:
 #   bash tools/windows/build-pgo.sh
-# PGO_INPUTS is the folder tools/build-firmware.py made from the M52 firmware, PGO_DIR the build folder.
+# PGO_INPUTS is the folder tools/build-firmware.py made from the M52 firmware, PGO_DIR the build folder. PGO_NATIVE=OFF makes
+# an exe that also runs on other processors than this computer's.
 #
-# Measured on 2026-12-19 (fixed 1.5e9-instruction M52 boot, same guest nanoseconds in every build): original 149.7 s,
+# Since the A64 translator does most of the work, this gains about 3% (2026-12-27, 4e8 instructions of the running phone).
+# With the interpreter alone it was much more. Measured on 2026-12-19 (fixed 1.5e9-instruction M52 boot, same guest nanoseconds in every build): original 149.7 s,
 # LTO + native 93.3 s, this PGO build 80.0 s (1.87x). PGO together with LTO builds but the exe crashes at start (a host
 # pointer that equals the guest address in Mmu::Read), so this script keeps LTO off. Rerun it after code changes: a stale
 # profile still builds (-fprofile-correction) but helps less.
@@ -14,13 +16,14 @@ DIR=${PGO_DIR:-build-windows-yupik-pgo}
 INSTRUCTIONS=${PGO_TRAIN_INSTRUCTIONS:-1500000000}
 INPUTS=${PGO_INPUTS:-boot-inputs/M52}
 JOBS=${PGO_JOBS:-$(nproc)}
+NATIVE=${PGO_NATIVE:-ON}
 
 for file in Image dtb-m52.dtb ramdisk.cpio cmdline; do
     [ -f "$INPUTS/$file" ] || { echo "build-pgo: missing $INPUTS/$file (the M52 boot inputs train the profile)"; exit 1; }
 done
 
 configure() {
-    cmake -S . -B "$DIR" -G Ninja -DDM2Q_SOC=yupik -DDM2Q_NATIVE_CPU=ON -DDM2Q_LTO=OFF \
+    cmake -S . -B "$DIR" -G Ninja -DDM2Q_SOC=yupik -DDM2Q_NATIVE_CPU="$NATIVE" -DDM2Q_LTO=OFF \
         -DCMAKE_CXX_FLAGS="$1" -DCMAKE_EXE_LINKER_FLAGS="$2" > /dev/null
 }
 
