@@ -343,7 +343,7 @@ static Types::U32 gWarmResets = 0;
 static Machine::SliceHook gSliceHook = nullptr;
 static void* gSliceContext = nullptr;
 
-static constexpr Types::U32 CPU_SNAPSHOT_VERSION = 1;
+static constexpr Types::U32 CPU_SNAPSHOT_VERSION = 2; // 2: the AArch32 registers of a core in a 32-bit program
 
 static const Types::U32 ENC_SCTLR_EL1 = SysReg::PackEncoding(3, 0, 1, 0, 0);
 static const Types::U32 ENC_TTBR0_EL1 = SysReg::PackEncoding(3, 0, 2, 0, 0);
@@ -1691,7 +1691,7 @@ static bool IdleMakesProgress(CpuState::Core& core, Types::U64& barren)
     return barren < IDLE_BARREN_LIMIT;
 }
 
-static constexpr Types::U64 CPU_SNAPSHOT_BYTES = 16 + Types::U64(Types::NUM_CORES) * (sizeof(CpuState::Core) + 1 + 8);
+static constexpr Types::U64 CPU_SNAPSHOT_BYTES = 16 + Types::U64(Types::NUM_CORES) * (sizeof(CpuState::Core) + 1 + 8 + sizeof(Aarch32::SavedState));
 
 static bool SaveCpuState(Snapshot::Writer& writer)
 {
@@ -1714,6 +1714,19 @@ static bool SaveCpuState(Snapshot::Writer& writer)
     {
         if (!writer.WriteU64(gFurthestPc[index])) return false;
     }
+
+    Types::U32 in32Bit = 0;
+
+    for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
+    {
+        Aarch32::SavedState state;
+
+        Aarch32::SaveState(index, state);
+        in32Bit += state.active;
+        if (!writer.WriteBytes(&state, sizeof(state))) return false;
+    }
+
+    LOG_INFO(Log::Category::Machine, "machine: %u cores saved inside a 32-bit program", in32Bit);
 
     return true;
 }
@@ -1744,6 +1757,15 @@ static bool LoadCpuState(Snapshot::Reader& reader)
     for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
     {
         if (!reader.ReadU64(gFurthestPc[index])) return false;
+    }
+
+    for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
+    {
+        Aarch32::SavedState state;
+
+        if (!reader.ReadBytes(&state, sizeof(state))) return false;
+
+        Aarch32::RestoreState(index, state);
     }
 
     Machine::InvalidateMmuMirror();

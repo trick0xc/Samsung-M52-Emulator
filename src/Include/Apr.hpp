@@ -85,6 +85,13 @@ namespace Apr
     // ASM (q6asm_callback, q6asm_srvc_callback and their senders).
     static constexpr Types::U32 ASM_MAP_REGIONS = 0x00010D92u;
     static constexpr Types::U32 ASM_RSP_MAP_REGIONS = 0x00010D93u;
+    // The decoder format of an opened stream (__q6asm_open_write): the four versions of linear PCM. Anything else is compressed.
+    static constexpr Types::U32 ASM_OPEN_WRITE = 0x00010DB3u;
+    static constexpr Types::U32 ASM_OPEN_FORMAT_OFFSET = 0xCu;
+    static constexpr Types::U32 ASM_FORMAT_PCM_V2 = 0x00010DA5u;
+    static constexpr Types::U32 ASM_FORMAT_PCM_V3 = 0x00010DDCu;
+    static constexpr Types::U32 ASM_FORMAT_PCM_V4 = 0x0001320Cu;
+    static constexpr Types::U32 ASM_FORMAT_PCM_V5 = 0x00013222u;
     static constexpr Types::U32 ASM_WRITE = 0x00010DABu;
     static constexpr Types::U32 ASM_WRITE_DONE = 0x00010D99u;
     static constexpr Types::U32 ASM_READ = 0x00010DACu;
@@ -111,6 +118,7 @@ namespace Apr
     static constexpr Types::U32 ASM_OPEN_SHARED_WRITE = 0x00010DD9u;
     static constexpr Types::U32 ASM_OPEN_SHARED_READ = 0x00010DDAu;
     static constexpr Types::U32 SHARED_POSITION_OFFSET = 0x10u;
+    static constexpr Types::U32 SHARED_RING_OFFSET = 0x20u;
     static constexpr Types::U32 SHARED_RING_BYTES_OFFSET = 0x28u;
     static constexpr Types::U32 SHARED_FORMAT_OFFSET = 0x38u;
     static constexpr Types::U64 SHARED_PERIOD_NANOS = 1000000ull;
@@ -158,7 +166,13 @@ namespace Apr
         Types::U32 sharedBytes;
         Types::U32 frameBytes;
         Types::U32 frameCounter;
-        Types::U32 reserved;
+        Types::U8 channels;
+        Types::U8 bits;
+        Types::U8 sampleBits;
+        // The host may play it: PCM on its way out, not a compressed format or a recording.
+        Types::U8 audible;
+        Types::U64 sharedRing;
+        Types::U64 heardFrames;
     };
 
     struct Reply
@@ -168,6 +182,9 @@ namespace Apr
         Types::U64 sequence;
         Types::U32 stream;
         Types::U32 length;
+        // Of a finished playback buffer: what the host plays when the answer leaves.
+        Types::U32 heardBytes;
+        Types::U32 reserved;
         Types::U8 packet[MAX_PACKET_BYTES];
     };
 

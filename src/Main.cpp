@@ -1,6 +1,7 @@
 #include "Machine.hpp"
 #include "Memory.hpp"
 #include "Touchscreen.hpp"
+#include "HostAudio.hpp"
 #include "HostDisplay.hpp"
 #include "Hvf.hpp"
 #include <csignal>
@@ -740,6 +741,9 @@ int main(int argc, char** argv)
         Machine::Shutdown();
         return 1;
     }
+    // DM2Q_SOUND=0 keeps an open phone quiet; 1 lets one without a window be heard.
+    const char* const sound = std::getenv("DM2Q_SOUND");
+    HostAudio::Start(sound != nullptr && *sound != 0 ? *sound != '0' : window);
     std::printf("backend   %s\n", config.useHvf ? "hvf (native ARM64)" : "interpreter");
     if (gConsoleInputPath && !ConsoleInput::Start(gConsoleInputPath))
         std::fprintf(stderr, "dm2q-emu: --console-input %s could not be opened\n", gConsoleInputPath);
@@ -753,6 +757,7 @@ int main(int argc, char** argv)
     Machine::ClearSliceHook();
     DisplayOut::Stop();
     HostDisplay::Stop();
+    HostAudio::Stop();
 
     const Types::U32 ratio = Clock::AchievedRatioPerMille();
 

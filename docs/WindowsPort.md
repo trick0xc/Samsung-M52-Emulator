@@ -108,7 +108,6 @@ fixed or documented here.
 - **Missing on Windows:** hardware video decoding (VideoToolbox), the Metal GPU backend (the
   software rasteriser is used) and live snapshots (`dm2q-ctl.py --snapshot` needs HVF).
   `--control FIFO` and `--console-input FIFO` are also missing, because Windows has no FIFOs.
-- **Snapshots:** they do not save a core's AArch32 state.
 - **RKP write protection:** as above, protected pages are recorded but not enforced. A write
   that RKP would refuse goes through instead of stopping the machine.
 - **AArch32 limits:** it is refused under the boot chain (`--boot-chain`, `--boot-tz`), because

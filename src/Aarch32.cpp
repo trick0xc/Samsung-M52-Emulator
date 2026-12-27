@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 static constexpr Types::U64 USER_MODE = 0x10;
 static constexpr Types::U64 MODE_MASK = 0x1F;
@@ -133,6 +134,37 @@ void Aarch32::Leave(CpuState::Core& core, Types::U64& savedState, Types::U64& re
 
     savedState = state.cpsr;
     returnAddress = state.r[15];
+}
+
+void Aarch32::SaveState(Types::U32 coreIndex, Aarch32::SavedState& destination)
+{
+    const Arm32::State& state = gState[coreIndex].state;
+
+    destination = {};
+    destination.active = Active(coreIndex) ? 1u : 0u;
+    std::memcpy(destination.r, state.r, sizeof(destination.r));
+    std::memcpy(destination.d, state.d, sizeof(destination.d));
+    destination.cpsr = state.cpsr;
+    destination.tls = state.tls;
+    destination.fpscr = state.fpscr;
+    destination.floatingEnabled = state.floatingEnabled ? 1u : 0u;
+    destination.retired = state.retired;
+}
+
+void Aarch32::RestoreState(Types::U32 coreIndex, const Aarch32::SavedState& source)
+{
+    Arm32::State& state = gState[coreIndex].state;
+
+    // No exclusive reservation and no cached translation survive: the guest retries the first, and the second is looked up again.
+    Arm32::Reset(state);
+    std::memcpy(state.r, source.r, sizeof(state.r));
+    std::memcpy(state.d, source.d, sizeof(state.d));
+    state.cpsr = source.cpsr;
+    state.tls = source.tls;
+    state.fpscr = source.fpscr;
+    state.floatingEnabled = source.floatingEnabled != 0;
+    state.retired = source.retired;
+    gActive[coreIndex].value.store(source.active != 0, std::memory_order_relaxed);
 }
 
 static Types::U64 Syndrome(const Arm32::State& state, Arm32::Result result)

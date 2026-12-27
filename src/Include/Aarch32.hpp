@@ -33,4 +33,21 @@ namespace Aarch32
     // Forgets cached instruction translations before the core runs again: while it waited, other
     // cores may have changed the page tables and invalidated TLBs by broadcast.
     void Resume(Types::U32 coreIndex);
+
+    // What a core has while it runs AArch32 code and its AArch64 registers do not show, for snapshots.
+    struct SavedState
+    {
+        Types::U32 active;
+        Types::U32 r[16];
+        Types::U32 cpsr;
+        Types::U32 tls;
+        Types::U32 fpscr;
+        Types::U32 floatingEnabled;
+        Types::U32 reserved;
+        Types::U64 d[32];
+        Types::U64 retired;
+    };
+
+    void SaveState(Types::U32 coreIndex, SavedState& destination);
+    void RestoreState(Types::U32 coreIndex, const SavedState& source);
 }

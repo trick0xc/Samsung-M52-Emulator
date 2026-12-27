@@ -2512,7 +2512,7 @@ Types::Status Snapshot::Initialise()
     }
     if (LiveApr())
     {
-        Snapshot::RegisterModule(Snapshot::Module::Apr, 1, sizeof(Apr::SavedState), SaveWhole<Apr::SavedState, Apr::SaveState>,
+        Snapshot::RegisterModule(Snapshot::Module::Apr, 2, sizeof(Apr::SavedState), SaveWhole<Apr::SavedState, Apr::SaveState>,
                                  LoadWhole<Apr::SavedState, Apr::RestoreState>);
     }
 #endif

@@ -1,5 +1,6 @@
 #include "Apr.hpp"
 
+#include "HostAudio.hpp"
 #include "Log.hpp"
 #include "Memory.hpp"
 #include "Smmu.hpp"
@@ -110,6 +111,51 @@ namespace
         return Types::IsOk(Memory::WriteBlock(physical, bytes, length));
     }
 
+    // Gives the host "bytes" of the stream's samples from "address" on, one guest page at a time.
+    void Hear(const Apr::Stream& stream, Types::U64 address, Types::U32 bytes)
+    {
+        const HostAudio::Format format = { stream.bytesPerSecond / stream.frameBytes, stream.channels, stream.bits, stream.sampleBits };
+        static Types::U8 samples[64u * 1024u];
+        Types::U32 done = 0;
+
+        bytes = bytes < sizeof(samples) ? bytes : static_cast<Types::U32>(sizeof(samples));
+
+        while (done < bytes)
+        {
+            const Types::U64 device = (address + done) & 0xFFFFFFFFull;
+            const Types::U32 page = 0x1000u - static_cast<Types::U32>(device & 0xFFFull);
+            const Types::U32 count = page < bytes - done ? page : bytes - done;
+            Types::GuestPhys physical = 0;
+
+            if (Smmu::TranslateStream(Apr::STREAM_ID, device, physical) != Smmu::Mapping::Translated) return;
+            if (!Types::IsOk(Memory::ReadBlock(physical, samples + done, count))) return;
+
+            done += count;
+        }
+
+        HostAudio::Play(stream.port, format, samples, done);
+    }
+
+    // The part of a shared ring that the position record has just moved past.
+    void HearShared(Apr::Stream& stream, Types::U64 frames)
+    {
+        const Types::U64 passed = frames - stream.heardFrames;
+        const Types::U64 ringFrames = stream.sharedBytes / stream.frameBytes;
+
+        // After a jump of a whole ring only the last one is still there.
+        if (passed > ringFrames) stream.heardFrames = frames - ringFrames;
+
+        while (stream.heardFrames < frames)
+        {
+            const Types::U64 slot = stream.heardFrames % ringFrames;
+            const Types::U64 left = frames - stream.heardFrames;
+            const Types::U64 count = left < ringFrames - slot ? left : ringFrames - slot;
+
+            Hear(stream, stream.sharedRing + slot * stream.frameBytes, static_cast<Types::U32>(count) * stream.frameBytes);
+            stream.heardFrames += count;
+        }
+    }
+
     bool AnnounceOnce(Types::U32 opcode)
     {
         for (Types::U32 index = 0; index < state.announcedCount; ++index)
@@ -165,6 +211,7 @@ namespace
         slot->durationNanos = 0;
         slot->sequence = state.nextSequence++;
         slot->stream = Apr::STREAM_SLOTS;
+        slot->heardBytes = 0;
         slot->length = total;
         ++state.replyCount;
         if (dueNanos < earliestNanos) earliestNanos = dueNanos;
@@ -239,6 +286,7 @@ namespace
             if (release)
             {
                 next->dueNanos = nowNanos;
+                next->heardBytes = 0;
                 continue;
             }
 
@@ -279,6 +327,7 @@ namespace
             Store32(record + 8, static_cast<Types::U32>(wall));
             Store32(record + 12, static_cast<Types::U32>(wall >> 32));
             active = WriteDsp(stream.sharedPosition, record, sizeof(record)) || active;
+            if (stream.audible != 0 && HostAudio::Listening()) HearShared(stream, frames);
         }
 
         state.sharedDueNanos = active ? nowNanos + Apr::SHARED_PERIOD_NANOS : Apr::NOT_SCHEDULED;
@@ -319,6 +368,9 @@ namespace
         const Types::U32 sampleBits = word >= bits && word <= 32u ? word : bits;
         Apr::Stream& stream = state.streams[StreamFor(request.destinationPort)];
 
+        stream.channels = static_cast<Types::U8>(channels);
+        stream.bits = static_cast<Types::U8>(bits);
+        stream.sampleBits = static_cast<Types::U8>(sampleBits);
         stream.frameBytes = channels * sampleBits / 8u;
         stream.bytesPerSecond = rate * stream.frameBytes;
         LOG_INFO(Log::Category::Device, "apr: stream 0x%x is pcm at %u Hz, %u bits in %u, %u channels", request.destinationPort, rate, bits,
@@ -356,6 +408,7 @@ namespace
 
         reply->stream = index;
         reply->durationNanos = duration;
+        reply->heardBytes = !capture && stream.audible != 0 && stream.frameBytes != 0 ? bytes : 0u;
         if (stream.running != 0) stream.busyUntilNanos = due;
         ++state.bufferDoneCount;
 
@@ -428,6 +481,19 @@ namespace
             case Apr::ASM_GET_PARAMS_V3:
             case Apr::ASM_GET_MTMX_PARAMS:
             case Apr::ASM_GET_PATH_DELAY: return Acknowledge(request, Apr::STATUS_UNSUPPORTED, nowNanos);
+            case Apr::ASM_OPEN_WRITE:
+            {
+                if (available < Apr::ASM_OPEN_FORMAT_OFFSET + 4u) break;
+
+                const Types::U32 format = Load32(body + Apr::ASM_OPEN_FORMAT_OFFSET);
+                const bool pcm = format == Apr::ASM_FORMAT_PCM_V2 || format == Apr::ASM_FORMAT_PCM_V3 || format == Apr::ASM_FORMAT_PCM_V4
+                    || format == Apr::ASM_FORMAT_PCM_V5;
+
+                state.streams[StreamFor(request.destinationPort)].audible = pcm ? 1u : 0u;
+                if (!pcm) LOG_WARN(Log::Category::Device, "apr: stream 0x%x plays the compressed format 0x%x, which stays silent",
+                                   request.destinationPort, format);
+                break;
+            }
             case Apr::ASM_MEDIA_FORMAT:
                 if (available > 4u) NoteFormat(request, body + 4, available - 4u);
                 break;
@@ -445,6 +511,8 @@ namespace
                 stream.sharedPosition = Load32(body + Apr::SHARED_POSITION_OFFSET)
                     | (static_cast<Types::U64>(Load32(body + Apr::SHARED_POSITION_OFFSET + 4u)) << 32);
                 stream.sharedBytes = Load32(body + Apr::SHARED_RING_BYTES_OFFSET);
+                stream.sharedRing = Load32(body + Apr::SHARED_RING_OFFSET);
+                stream.audible = request.opcode == Apr::ASM_OPEN_SHARED_WRITE && stream.sharedBytes >= stream.frameBytes ? 1u : 0u;
                 break;
             }
             case Apr::ASM_SET_ENCDEC_PARAM:
@@ -457,7 +525,10 @@ namespace
             case Apr::ASM_PAUSE:
             case Apr::ASM_SUSPEND: ControlSession(request.destinationPort, false, false, nowNanos); break;
             case Apr::ASM_FLUSH:
-            case Apr::ASM_FLUSH_READS: Reschedule(StreamFor(request.destinationPort), nowNanos, true); break;
+            case Apr::ASM_FLUSH_READS:
+                HostAudio::Silence(request.destinationPort);
+                Reschedule(StreamFor(request.destinationPort), nowNanos, true);
+                break;
             case Apr::ASM_CLOSE:
             {
                 const Types::U32 index = StreamFor(request.destinationPort);
@@ -467,6 +538,7 @@ namespace
                 {
                     if (reply.stream == index) reply.stream = Apr::STREAM_SLOTS;
                 }
+                HostAudio::Silence(request.destinationPort);
                 state.streams[index] = {};
                 break;
             }
@@ -683,6 +755,10 @@ bool Apr::NextDue(Types::U64 nowNanos, Types::U8* output, Types::U32 capacity, T
     }
 
     if (next == nullptr || next->length > capacity || output == nullptr) return false;
+
+    // The driver may fill the buffer again once it has this packet.
+    if (next->heardBytes != 0 && next->stream < Apr::STREAM_SLOTS && HostAudio::Listening())
+        Hear(state.streams[next->stream], Load32(next->packet + Apr::HEADER_BYTES), next->heardBytes);
 
     std::memcpy(output, next->packet, next->length);
     length = next->length;

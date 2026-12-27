@@ -56,6 +56,7 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
         src/Platform/Arm32JitThumb.cpp
         src/Platform/JitMemory.cpp
         src/Platform/HostVideoMac.cpp
+        src/Platform/HostAudioDisabled.cpp
         src/Platform/MetalGpu.mm
         src/Platform/GpuMetal.mm
         src/Platform/Ir3MslHost.mm
@@ -83,6 +84,7 @@ elseif(WIN32)
     endif()
     list(APPEND EMULATOR_SOURCES
         src/Platform/WinDisplay.cpp
+        src/Platform/WinAudio.cpp
         src/Platform/HvfDisabled.cpp
         src/Platform/HostVideoDisabled.cpp
         src/Platform/GlApi.cpp
