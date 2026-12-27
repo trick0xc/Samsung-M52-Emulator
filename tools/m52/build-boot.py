@@ -4,7 +4,7 @@ What comes out matches what the phone's bootloader hands its kernel, compared wi
 - Image: the kernel of boot.img.
 - ramdisk.cpio: the vendor_boot ramdisk followed by the boot one, both still gzip, as the bootloader joins them.
 - dtb-m52.dtb: the vendor_boot tree with the dtbo overlay of the board revision, plus what the bootloader and Samsung's
-  hypervisor add to it (BOOTLOADER_PROPERTIES, HYPERVISOR, UH_REGIONS). Every node and property is the phone's except
+  hypervisor add to it (BOOTLOADER_PROPERTIES, LPDDR4X, HYPERVISOR, UH_REGIONS). Every node and property is the phone's except
   /chosen and /memory, which the emulator writes itself.
 - cmdline: the boot image's, with the console on the UART and what the bootloader appends that the kernel needs.
 
@@ -40,11 +40,12 @@ def names(*values):
     return b"".join(value.encode() + b"\0" for value in values)
 
 
+LPDDR4X = cells(7)
+
 # Properties the overlay's root carries into the tree's root.
 OVERLAY_ROOT = ("model", "compatible", "qcom,board-id")
 
 BOOTLOADER_PROPERTIES = (
-    ("/memory", "ddr_device_type", cells(7)),
     ("/mem-offline", "granule", cells(0x100)),
     ("/soc/timer", "always-on", b""),
     # The watchdog belongs to the hypervisor, which offers its own (qcom,hh-watchdog below).
@@ -112,6 +113,11 @@ def add_bootloader_changes(root, overlay):
         node = BF.find_path(root, path)
         if node is None: BF.fail("the device tree has no " + path)
         node.properties[name] = value
+
+    # First in its node, as on the phone: the emulator writes a ddr_device_type too, and the kernel takes the first one.
+    memory = root.child("memory")
+    if memory is None: BF.fail("the device tree has no /memory")
+    memory.properties = {"ddr_device_type": LPDDR4X, **memory.properties}
 
     reserved = root.child("reserved-memory")
     if reserved is None: BF.fail("the device tree has no /reserved-memory")

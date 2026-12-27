@@ -2475,7 +2475,7 @@ Types::Status Machine::BuildDeviceTree(const void* source, Types::U64 sourceLeng
         WriteBig32(regPayload + regLength, Machine::FDT_PROP);
         WriteBig32(regPayload + regLength + 4, 4);
         WriteBig32(regPayload + regLength + 8, ddrTypeNameOffset);
-        WriteBig32(regPayload + regLength + 12, Machine::DDR_TYPE_LPDDR5X);
+        WriteBig32(regPayload + regLength + 12, Machine::DDR_DEVICE_TYPE);
         regLength = regLength + 16;
 
         splices[spliceCount].start = edit.memoryRegStart;

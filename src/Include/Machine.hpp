@@ -211,7 +211,12 @@ namespace Machine
     static constexpr Types::U32 VDDA_PHY_MICROVOLT = 880000;
     static constexpr Types::U32 VDDA_PLL_MICROVOLT = 1200000;
     static constexpr const char* DDR_DEVICE_TYPE_PROPERTY = "ddr_device_type";
-    static constexpr Types::U32 DDR_TYPE_LPDDR5X = 0x9;
+    // The kernel picks its memory frequency tables by this; without a table for it the memlat driver oopses.
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr Types::U32 DDR_DEVICE_TYPE = 0x7; // LPDDR4X
+#else
+    static constexpr Types::U32 DDR_DEVICE_TYPE = 0x9; // LPDDR5X
+#endif
     static constexpr const char* ADDRESS_CELLS_PROPERTY = "#address-cells";
     static constexpr const char* SIZE_CELLS_PROPERTY = "#size-cells";
     static constexpr Types::U32 DEFAULT_ADDRESS_CELLS = 2;
