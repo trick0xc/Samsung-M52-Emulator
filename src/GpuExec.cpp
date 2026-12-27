@@ -1,12 +1,18 @@
 #include "GpuExec.hpp"
 
+#include "A6xx.hpp"
 #include "Clock.hpp"
 #include "GpuBlit.hpp"
 #include "GpuDraw.hpp"
 #include "GpuMetal.hpp"
+#include "GpuRegs.hpp"
 #include "GpuResolve.hpp"
 #include "Log.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -27,6 +33,7 @@ struct Walker
     Types::U32 bin;
     Types::U32 bins;
     Types::U32 binOrdinal;
+    const GpuExec::RingHooks* ring;
 };
 
 static constexpr Types::U32 STATE_TYPE_CONSTANTS = 1u;
@@ -58,6 +65,12 @@ static constexpr Types::U32 OP_NON_CONTEXT_REG_BUNCH = 0x5Du;
 static constexpr Types::U32 OP_SET_MARKER = 0x65u;
 static constexpr Types::U32 OP_FIXED_STRIDE_DRAW_TABLE = 0x7Fu;
 
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U32 OP_WAIT_REG_MEM = 0x3Cu;
+static constexpr Types::U32 OP_SMMU_TABLE_UPDATE = 0x53u;
+static constexpr Types::U32 OP_SET_PSEUDO_REG = 0x56u;
+#endif
+
 static constexpr Types::U32 INDIRECT_OP_NORMAL = 0x2u;
 static constexpr Types::U32 INDIRECT_OP_INDEXED = 0x4u;
 static constexpr Types::U32 INDIRECT_OP_INDIRECT_COUNT = 0x6u;
@@ -80,6 +93,12 @@ static std::unique_ptr<Types::U8[]> gmem;
 static GpuExec::Handlers observer;
 static bool pipelineEnabled = true;
 static bool asyncCompletion;
+static std::atomic<Types::U64> counterFloor{0u};
+
+static Types::U64 CounterNow()
+{
+    return std::max(Clock::CounterValue(), counterFloor.load(std::memory_order_relaxed));
+}
 static GpuExec::Result totals;
 static Types::U32 issueLog[GpuExec::ISSUE_COUNT];
 
@@ -116,14 +135,26 @@ static void WriteRegister(Walker& walker, Types::U32 reg, Types::U32 value)
         return;
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    reg = A6xx::Canonical(reg);
+#endif
+
     walker.context->regs[reg] = value;
 }
 
 static Types::U32 ReadRegister(Walker& walker, Types::U32 reg)
 {
+#if defined(DM2Q_SOC_YUPIK)
+    // Sem passe de binning de verdade, todo tile conta como visível; com zero o driver pularia os desenhos dele.
+    if (reg - A6xx::VSC_CHANNEL_VISIBILITY < A6xx::VSC_CHANNELS) return 0xFFFFFFFFu;
+    if (reg == A6xx::RBBM_PERFCTR_SRAM_INIT_STATUS) return 1u;
+
+    reg = A6xx::Canonical(reg);
+#endif
+
     if (reg >= GpuExec::CP_ALWAYS_ON_COUNTER_LO && reg <= GpuExec::CP_ALWAYS_ON_CONTEXT_HI)
     {
-        const Types::U64 counter = Clock::CounterValue();
+        const Types::U64 counter = CounterNow();
 
         return ((reg - GpuExec::CP_ALWAYS_ON_COUNTER_LO) & 1u) != 0u ? static_cast<Types::U32>(counter >> 32)
                                                                      : static_cast<Types::U32>(counter);
@@ -386,20 +417,80 @@ static void LoadState(Walker& walker, const Types::U32* words, Types::U32 count)
     Report(walker, GpuExec::Issue::UnsupportedLoadState, control);
 }
 
-static Types::U64 CounterValue()
-{
-    return Clock::CounterValue();
-}
-
 static bool OrderedWrite(Walker& walker, Types::U64 address, const void* data, Types::U64 bytes)
 {
-    if (asyncCompletion && GpuMetal::DeferWrite(*walker.space, address, data, bytes)) return true;
+    if ((asyncCompletion || walker.ring != nullptr) && GpuMetal::DeferWrite(*walker.space, address, data, bytes)) return true;
 
     GpuMetal::Flush();
 
     return GpuMemory::Write(*walker.space, address, data, bytes);
 }
 
+#if defined(DM2Q_SOC_YUPIK)
+// O que o a7xx tem em registrador próprio e o a6xx guarda em outro lugar.
+static void DeriveRegisters(GpuExec::Context& context)
+{
+    Types::U32* regs = context.regs;
+    const Types::U32 render = regs[GpuRegs::RB_RENDER_CNTL];
+    const bool sysmem = ((regs[A6xx::RB_CNTL] >> A6xx::RB_CNTL_BUFFERS_SHIFT) & 3u) == 3u;
+
+    regs[GpuRegs::RB_BUFFER_CNTL] = sysmem ? 0x3FFu : 0u;
+    regs[GpuRegs::RB_CLEAR_TARGET] = 1u; // o evento BLIT do a6xx limpa sempre a GMEM
+
+    for (Types::U32 index = 0; index < 8u; ++index)
+    {
+        Types::U32& info = regs[GpuRegs::RB_MRT_BUF_INFO + GpuRegs::RB_MRT_STRIDE * index];
+
+        info = (info & ~(1u << 11)) | (((render >> (A6xx::RB_RENDER_CNTL_FLAG_MRTS + index)) & 1u) << 11);
+    }
+
+    // Profundidade e estêncil na memória são sempre TILE6_3 no a6xx.
+    Types::U32& depth = regs[GpuRegs::RB_DEPTH_BUFFER_INFO];
+    depth = (depth & 0x1Fu) | (GpuRegs::TILE6_3 << 5) | (((render >> A6xx::RB_RENDER_CNTL_FLAG_DEPTH) & 1u) << 7);
+
+    Types::U32& stencil = regs[GpuRegs::RB_STENCIL_BUFFER_INFO];
+    stencil = (stencil & 3u) | (GpuRegs::TILE6_3 << 2);
+}
+
+static void EventWrite(Walker& walker, const Types::U32* words, Types::U32 count)
+{
+    const Types::U32 control = words[0];
+    const Types::U32 event = control & 0xFFu;
+
+    if (event == GpuExec::EVENT_CCU_RESOLVE && walker.mask != GpuExec::MODE_BINNING)
+    {
+        DeriveRegisters(*walker.context);
+        ++walker.result->resolves;
+
+        if (observer.event != nullptr)
+        {
+            GpuExec::Event record = { GpuExec::EVENT_KIND_RESOLVE, event, walker.marker, walker.mask, words, count };
+            observer.event(observer.opaque, *walker.context, *walker.space, record);
+        }
+
+        if (pipelineEnabled) GpuResolve::Execute(*walker.context, *walker.space, walker.marker, walker.mask);
+    }
+
+    if (event == A6xx::EVENT_ZPASS_DONE) Report(walker, GpuExec::Issue::UnsupportedEventWrite, control);
+
+    if (count >= 3u)
+    {
+        const bool stamp = (control & A6xx::EVENT_TIMESTAMP) != 0u;
+        const Types::U64 value = stamp ? CounterNow() : (count >= 4u ? words[3] : 0u);
+
+        if (!OrderedWrite(walker, Join(words[1], words[2]), &value, stamp ? 8ull : 4ull))
+        {
+            Report(walker, GpuExec::Issue::MemoryFault, words[1]);
+
+            return;
+        }
+
+        ++walker.result->memoryWrites;
+    }
+
+    if ((control & A6xx::EVENT_INTERRUPT) != 0u && walker.ring != nullptr) walker.ring->interrupt(walker.ring->opaque);
+}
+#else
 static void EventWrite(Walker& walker, const Types::U32* words, Types::U32 count)
 {
     const Types::U32 control = words[0];
@@ -443,7 +534,7 @@ static void EventWrite(Walker& walker, const Types::U32* words, Types::U32 count
     else if (source == 1u && count >= 5u) values.assign(words + 3, words + 5);
     else if (source == 2u || source == 3u)
     {
-        const Types::U64 counter = CounterValue();
+        const Types::U64 counter = CounterNow();
 
         values.push_back(static_cast<Types::U32>(counter));
         values.push_back(static_cast<Types::U32>(counter >> 32));
@@ -470,6 +561,7 @@ static void EventWrite(Walker& walker, const Types::U32* words, Types::U32 count
 
     ++walker.result->memoryWrites;
 }
+#endif
 
 static void MemoryWrite(Walker& walker, const Types::U32* words, Types::U32 count)
 {
@@ -974,6 +1066,10 @@ static void IssueDraw(Walker& walker, Types::U32 opcode, const Types::U32* words
 {
     RunGroups(walker, depth);
 
+#if defined(DM2Q_SOC_YUPIK)
+    DeriveRegisters(*walker.context);
+#endif
+
     if (walker.mask == GpuExec::MODE_BINNING)
     {
         ++walker.result->binningDrawsSkipped;
@@ -1146,7 +1242,7 @@ static void RunBuffer(Walker& walker, Types::U64 iova, Types::U32 dwords, Types:
 
     std::vector<Types::U32> words(dwords);
 
-    if (!GpuMemory::Read(*walker.space, iova, words.data(), static_cast<Types::U64>(dwords) * 4ull))
+    if (!GpuMetal::Read(*walker.space, iova, words.data(), static_cast<Types::U64>(dwords) * 4ull))
     {
         Report(walker, GpuExec::Issue::UnreadableBuffer, static_cast<Types::U32>(iova));
 
@@ -1235,6 +1331,34 @@ static bool RunBins(Walker& walker, const Types::U32* payload, Types::U32 count,
     return stopped;
 }
 
+// DM2Q_GPU_TRACE=1: um pacote por linha, para comparar com o que o driver do guest quis fazer.
+static void TracePacket(const Walker& walker, Types::U32 header, const Types::U32* payload, Types::U32 count, Types::U32 depth)
+{
+    static const bool enabled = std::getenv("DM2Q_GPU_TRACE") != nullptr;
+
+    if (!enabled) return;
+
+    char text[320];
+    int used = 0;
+
+    text[0] = '\0';
+
+    for (Types::U32 index = 0; index < count && index < 32u; ++index)
+    {
+        used += std::snprintf(text + used, sizeof(text) - static_cast<std::size_t>(used), " %x", payload[index]);
+    }
+
+    if ((header >> 28) == Pm4::TYPE4_HEADER)
+    {
+        LOG_INFO(Log::Category::Device, "pm4 s%u d%u reg %05x:%s", walker.submission, depth, (header >> 8) & Pm4::TYPE4_REGISTER_MASK, text);
+    }
+    else
+    {
+        LOG_INFO(Log::Category::Device, "pm4 s%u d%u op %02x (%u) m%u:%s", walker.submission, depth, (header >> 16) & Pm4::TYPE7_OPCODE_MASK,
+                 count, walker.mask, text);
+    }
+}
+
 static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords, Types::U32 depth)
 {
     Types::U32 cursor = 0;
@@ -1257,6 +1381,7 @@ static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords,
             }
 
             ++walker.result->packets;
+            TracePacket(walker, header, words + cursor + 1u, count, depth);
 
             if (Active(walker))
             {
@@ -1287,6 +1412,7 @@ static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords,
         }
 
         ++walker.result->packets;
+        TracePacket(walker, header, payload, count, depth);
         cursor += 1u + count;
 
         if (opcode == OP_THREAD_CONTROL)
@@ -1366,6 +1492,26 @@ static bool RunWords(Walker& walker, const Types::U32* words, Types::U32 dwords,
             case OP_SET_MARKER:
                 SetMarker(walker, payload[0]);
                 break;
+#if defined(DM2Q_SOC_YUPIK)
+            case OP_SMMU_TABLE_UPDATE:
+                if (walker.ring != nullptr && count >= 3u)
+                {
+                    GpuMetal::EndSubmission();
+                    GpuDraw::ForgetGeometry(true);
+                    walker.ring->pageTable(walker.ring->opaque, Join(payload[0], payload[1]), payload[2]);
+                    GpuMetal::BeginSubmission(*walker.space, Join(payload[0], payload[1]));
+                }
+
+                break;
+            case OP_SET_PSEUDO_REG:
+                for (Types::U32 index = 0; walker.ring != nullptr && index + 2u < count; index += 3u)
+                {
+                    walker.ring->pseudoRegister(walker.ring->opaque, payload[index] & 0x7FFu, Join(payload[index + 1u], payload[index + 2u]));
+                }
+                break;
+            case OP_WAIT_REG_MEM:
+                break; // a execução é síncrona: o que se espera já aconteceu
+#endif
             case GpuExec::CP_REG_TEST:
                 RegisterTest(walker, payload, count);
                 break;
@@ -1463,6 +1609,8 @@ void GpuExec::ResetAll()
 
     for (Types::U32 index = 0; index < GpuExec::CONTEXT_SLOTS; ++index) contexts[index].reset();
 
+    GpuMetal::ReleaseGuestResources();
+
     if (gmem) std::memset(gmem.get(), 0, GpuExec::GMEM_BYTES);
     if (GpuMetal::Enabled()) std::memset(GpuExec::Gmem(), 0, GpuExec::GMEM_BYTES);
 }
@@ -1500,6 +1648,11 @@ void GpuExec::SetPipelineEnabled(bool enabled)
     pipelineEnabled = enabled;
 }
 
+void GpuExec::SetCounterFloor(Types::U64 value)
+{
+    counterFloor.store(value, std::memory_order_relaxed);
+}
+
 void GpuExec::SetAsyncCompletion(bool enabled)
 {
     asyncCompletion = enabled;
@@ -1523,8 +1676,8 @@ static void Accumulate(const GpuExec::Result& result)
     for (Types::U32 index = 0; index < GpuExec::ISSUE_COUNT; ++index) totals.issues[index] += result.issues[index];
 }
 
-GpuExec::Result GpuExec::Execute(Types::U32 context, const GpuMemory::Space& space, const Pm4::IbEntry* ibs,
-                                 Types::U32 count, Types::U32 submission)
+static GpuExec::Result Run(Types::U32 context, const GpuMemory::Space& space, const Pm4::IbEntry* ibs, Types::U32 count,
+                           const Types::U32* words, Types::U32 dwords, Types::U32 submission, const GpuExec::RingHooks* ring)
 {
     GpuExec::Result result = {};
     GpuExec::Context* state = GpuExec::ContextFor(context);
@@ -1557,14 +1710,37 @@ GpuExec::Result GpuExec::Execute(Types::U32 context, const GpuMemory::Space& spa
     walker.bin = 0u;
     walker.bins = 0u;
     walker.binOrdinal = 0u;
+    walker.ring = ring;
 
-    for (Types::U32 index = 0; index < count; ++index) RunBuffer(walker, ibs[index].iova, ibs[index].bytes / 4u, 1u);
+    // Num envio do anel, o que foi desenhado e as escritas do CP (carimbos, contadores) só precisam estar na RAM no fim: o guest não
+    // vê um carimbo antes dos pixels.
+    if (ring != nullptr) GpuMetal::BeginSubmission(combined, ring->firstPageTable);
 
-    if (!asyncCompletion) GpuMetal::Flush();
+    GpuDraw::ForgetGeometry(ring != nullptr);
+
+    if (ring != nullptr) RunWords(walker, words, dwords, 0u);
+    else for (Types::U32 index = 0; index < count; ++index) RunBuffer(walker, ibs[index].iova, ibs[index].bytes / 4u, 1u);
+
+    GpuDraw::ForgetGeometry(false);
+
+    if (ring != nullptr) GpuMetal::EndSubmission();
+    else if (!asyncCompletion) GpuMetal::Flush();
 
     Accumulate(result);
 
     return result;
+}
+
+GpuExec::Result GpuExec::Execute(Types::U32 context, const GpuMemory::Space& space, const Pm4::IbEntry* ibs,
+                                 Types::U32 count, Types::U32 submission)
+{
+    return Run(context, space, ibs, count, nullptr, 0u, submission, nullptr);
+}
+
+GpuExec::Result GpuExec::ExecuteRing(Types::U32 context, const GpuMemory::Space& space, const Types::U32* words, Types::U32 dwords,
+                                     Types::U32 submission, const GpuExec::RingHooks& hooks)
+{
+    return Run(context, space, nullptr, 0u, words, dwords, submission, &hooks);
 }
 
 const GpuExec::Result& GpuExec::Totals()

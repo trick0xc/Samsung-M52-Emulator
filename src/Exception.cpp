@@ -3,6 +3,7 @@
 #include "SysReg.hpp"
 
 #include <atomic>
+#include <cstddef>
 
 static constexpr Types::U8 EL_MASK = 3;
 static constexpr Types::U8 EL0 = 0;
@@ -78,10 +79,22 @@ static constexpr Types::U32 INSTRUCTION_BYTES = 4;
 
 static std::atomic<bool> gEl3Implemented{false};
 static std::atomic<bool> gHostHypervisor{false};
-static std::atomic<Types::U64> gEntries[Types::NUM_CORES];
-static std::atomic<Types::U8> gPendingIrq[Types::NUM_CORES];
-static std::atomic<Types::U8> gPendingFiq[Types::NUM_CORES];
-static std::atomic<Types::U32> gPendingExit[Types::NUM_CORES];
+
+// What a running core looks at after each instruction, in one cache line for each core.
+struct alignas(64) SignalWords
+{
+    std::atomic<Types::U64> entries;
+    std::atomic<Types::U32> pendingExit;
+    std::atomic<Types::U8> pendingIrq;
+    std::atomic<Types::U8> pendingFiq;
+    std::atomic<Types::U8> attention;
+};
+
+static SignalWords gSignals[Types::NUM_CORES];
+
+static_assert(offsetof(SignalWords, pendingIrq) % 4 == 0 && offsetof(SignalWords, pendingFiq) == offsetof(SignalWords, pendingIrq) + 1 &&
+                  offsetof(SignalWords, attention) == offsetof(SignalWords, pendingIrq) + 2,
+              "SIGNAL_WORD_MASK reads the three as one word");
 static std::atomic<CpuState::Core*> gCores[Types::NUM_CORES];
 static Types::U8 gDit[Types::NUM_CORES];
 static Types::U8 gIl[Types::NUM_CORES];
@@ -100,9 +113,9 @@ static void RequestExit(CpuState::Core& core, Types::U32 reason)
 
 static void ClearRegistration(Types::U32 coreIndex)
 {
-    gPendingIrq[coreIndex].store(0, std::memory_order_relaxed);
-    gPendingFiq[coreIndex].store(0, std::memory_order_relaxed);
-    gPendingExit[coreIndex].store(Types::EXIT_NONE, std::memory_order_relaxed);
+    gSignals[coreIndex].pendingIrq.store(0, std::memory_order_relaxed);
+    gSignals[coreIndex].pendingFiq.store(0, std::memory_order_relaxed);
+    gSignals[coreIndex].pendingExit.store(Types::EXIT_NONE, std::memory_order_relaxed);
     gCores[coreIndex].store(nullptr, std::memory_order_relaxed);
     gDit[coreIndex] = 0;
     gIl[coreIndex] = 0;
@@ -114,7 +127,7 @@ static void RegisterCore(CpuState::Core& core)
 
     gCores[core.coreIndex].store(&core, std::memory_order_release);
 
-    const Types::U32 posted = gPendingExit[core.coreIndex].exchange(Types::EXIT_NONE, std::memory_order_acq_rel);
+    const Types::U32 posted = gSignals[core.coreIndex].pendingExit.exchange(Types::EXIT_NONE, std::memory_order_acq_rel);
 
     if (posted == Types::EXIT_NONE) return;
 
@@ -123,13 +136,13 @@ static void RegisterCore(CpuState::Core& core)
 
 static void PostExit(Types::U32 coreIndex, Types::U32 reason)
 {
-    gPendingExit[coreIndex].fetch_or(reason, std::memory_order_release);
+    gSignals[coreIndex].pendingExit.fetch_or(reason, std::memory_order_release);
 
     CpuState::Core* target = gCores[coreIndex].load(std::memory_order_acquire);
 
     if (target == nullptr) return;
 
-    const Types::U32 posted = gPendingExit[coreIndex].exchange(Types::EXIT_NONE, std::memory_order_acq_rel);
+    const Types::U32 posted = gSignals[coreIndex].pendingExit.exchange(Types::EXIT_NONE, std::memory_order_acq_rel);
 
     if (posted == Types::EXIT_NONE) return;
 
@@ -434,14 +447,14 @@ static void EnterException(CpuState::Core& core, Types::U8 targetEl, Types::U8 s
     ApplyControlledEntryState(core, targetEl);
 
     core.pc = core.vbar[targetEl] + offset;
-    gEntries[CoreSlot(core)].fetch_add(1, std::memory_order_relaxed);
+    gSignals[CoreSlot(core)].entries.fetch_add(1, std::memory_order_relaxed);
 
     RequestExit(core, ExitReasonFor(kind));
 }
 
 Types::U64 Exception::EntryCount(Types::U32 coreIndex)
 {
-    return coreIndex < Types::NUM_CORES ? gEntries[coreIndex].load(std::memory_order_relaxed) : 0;
+    return coreIndex < Types::NUM_CORES ? gSignals[coreIndex].entries.load(std::memory_order_relaxed) : 0;
 }
 
 void Exception::RaiseFromAarch32(CpuState::Core& core, Kind kind, Types::U64 syndrome, Types::U64 faultAddress)
@@ -568,7 +581,7 @@ void Exception::SetPendingIrq(Types::U32 coreIndex, bool pending)
 {
     if (coreIndex >= Types::NUM_CORES) return;
 
-    gPendingIrq[coreIndex].store(pending ? 1 : 0, std::memory_order_release);
+    gSignals[coreIndex].pendingIrq.store(pending ? 1 : 0, std::memory_order_release);
 
     if (!pending) return;
 
@@ -579,19 +592,36 @@ void Exception::SetPendingFiq(Types::U32 coreIndex, bool pending)
 {
     if (coreIndex >= Types::NUM_CORES) return;
 
-    gPendingFiq[coreIndex].store(pending ? 1 : 0, std::memory_order_release);
+    gSignals[coreIndex].pendingFiq.store(pending ? 1 : 0, std::memory_order_release);
 
     if (!pending) return;
 
     PostExit(coreIndex, Types::EXIT_INTERRUPT);
 }
 
+Exception::CoreSignals Exception::Signals(Types::U32 coreIndex)
+{
+    const Types::U32 slot = coreIndex < Types::NUM_CORES ? coreIndex : 0;
+
+    return {&gSignals[slot].pendingIrq, &gSignals[slot].pendingFiq, &gSignals[slot].entries, &gSignals[slot].attention};
+}
+
+void Exception::SetAttention(Types::U32 coreIndex, bool raised)
+{
+    if (coreIndex < Types::NUM_CORES) gSignals[coreIndex].attention.store(raised ? 1 : 0, std::memory_order_seq_cst);
+}
+
+bool Exception::Attention(Types::U32 coreIndex)
+{
+    return coreIndex < Types::NUM_CORES && gSignals[coreIndex].attention.load(std::memory_order_acquire) != 0;
+}
+
 bool Exception::HasPendingInterrupt(const CpuState::Core& core)
 {
     if (core.coreIndex >= Types::NUM_CORES) return false;
 
-    if (gPendingFiq[core.coreIndex].load(std::memory_order_acquire) != 0 && AsynchronousTakeable(core, Kind::Fiq, DAIF_F_BIT)) return true;
-    if (gPendingIrq[core.coreIndex].load(std::memory_order_acquire) != 0 && AsynchronousTakeable(core, Kind::Irq, DAIF_I_BIT)) return true;
+    if (gSignals[core.coreIndex].pendingFiq.load(std::memory_order_acquire) != 0 && AsynchronousTakeable(core, Kind::Fiq, DAIF_F_BIT)) return true;
+    if (gSignals[core.coreIndex].pendingIrq.load(std::memory_order_acquire) != 0 && AsynchronousTakeable(core, Kind::Irq, DAIF_I_BIT)) return true;
 
     return false;
 }
@@ -602,13 +632,13 @@ void Exception::DeliverPending(CpuState::Core& core)
 
     RegisterCore(core);
 
-    if (gPendingFiq[core.coreIndex].load(std::memory_order_acquire) != 0 && AsynchronousTakeable(core, Kind::Fiq, DAIF_F_BIT))
+    if (gSignals[core.coreIndex].pendingFiq.load(std::memory_order_acquire) != 0 && AsynchronousTakeable(core, Kind::Fiq, DAIF_F_BIT))
     {
         Raise(core, Kind::Fiq, SyndromeClass::Unknown, 0, 0);
         return;
     }
 
-    if (gPendingIrq[core.coreIndex].load(std::memory_order_acquire) != 0 && AsynchronousTakeable(core, Kind::Irq, DAIF_I_BIT))
+    if (gSignals[core.coreIndex].pendingIrq.load(std::memory_order_acquire) != 0 && AsynchronousTakeable(core, Kind::Irq, DAIF_I_BIT))
     {
         Raise(core, Kind::Irq, SyndromeClass::Unknown, 0, 0);
     }
@@ -687,9 +717,9 @@ void Exception::SaveState(Exception::SavedState& state)
 {
     for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
     {
-        state.pendingIrq[index] = gPendingIrq[index].load(std::memory_order_relaxed);
-        state.pendingFiq[index] = gPendingFiq[index].load(std::memory_order_relaxed);
-        state.pendingExit[index] = gPendingExit[index].load(std::memory_order_relaxed);
+        state.pendingIrq[index] = gSignals[index].pendingIrq.load(std::memory_order_relaxed);
+        state.pendingFiq[index] = gSignals[index].pendingFiq.load(std::memory_order_relaxed);
+        state.pendingExit[index] = gSignals[index].pendingExit.load(std::memory_order_relaxed);
         state.dit[index] = gDit[index];
         state.il[index] = gIl[index];
     }
@@ -699,9 +729,9 @@ void Exception::RestoreState(const Exception::SavedState& state)
 {
     for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
     {
-        gPendingIrq[index].store(state.pendingIrq[index], std::memory_order_relaxed);
-        gPendingFiq[index].store(state.pendingFiq[index], std::memory_order_relaxed);
-        gPendingExit[index].store(state.pendingExit[index], std::memory_order_relaxed);
+        gSignals[index].pendingIrq.store(state.pendingIrq[index], std::memory_order_relaxed);
+        gSignals[index].pendingFiq.store(state.pendingFiq[index], std::memory_order_relaxed);
+        gSignals[index].pendingExit.store(state.pendingExit[index], std::memory_order_relaxed);
         gDit[index] = state.dit[index];
         gIl[index] = state.il[index];
     }

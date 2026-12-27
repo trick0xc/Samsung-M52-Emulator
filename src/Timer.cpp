@@ -70,6 +70,7 @@ struct CoreTimers
 
 static CoreTimers coreTimers[Types::NUM_CORES];
 static std::atomic<bool> timerInitialised{false};
+static std::atomic<Types::U64> deviceDeadline{Timer::NO_DEADLINE};
 static std::atomic<Types::U32> reportedFrequency{static_cast<Types::U32>(Timer::CNTFRQ_HZ)};
 
 static const char* ChannelName(Timer::Id id)
@@ -308,14 +309,14 @@ Types::U64 Timer::NextDeadlineNanos()
     return earliest;
 }
 
-Types::U64 Timer::NextFutureDeadlineNanos()
+static Types::U64 FutureDeadline(Types::U32 firstCore, Types::U32 lastCore)
 {
     Types::U64 earliest = Timer::NO_DEADLINE;
     if (!timerInitialised.load(std::memory_order_acquire)) return earliest;
 
     const Types::U64 now = Clock::GuestNanos();
 
-    for (Types::U32 coreIndex = 0; coreIndex < Types::NUM_CORES; ++coreIndex)
+    for (Types::U32 coreIndex = firstCore; coreIndex < lastCore; ++coreIndex)
     {
         for (Types::U32 slot = 0; slot < TIMER_COUNT; ++slot)
         {
@@ -339,6 +340,24 @@ Types::U64 Timer::NextFutureDeadlineNanos()
     }
 
     return earliest;
+}
+
+Types::U64 Timer::NextFutureDeadlineNanos()
+{
+    const Types::U64 timer = FutureDeadline(0, Types::NUM_CORES);
+    const Types::U64 device = deviceDeadline.load(std::memory_order_relaxed);
+
+    return device < timer ? device : timer;
+}
+
+void Timer::SetDeviceDeadline(Types::U64 nanos)
+{
+    deviceDeadline.store(nanos, std::memory_order_relaxed);
+}
+
+Types::U64 Timer::NextFutureDeadlineNanosOf(Types::U32 coreIndex)
+{
+    return FutureDeadline(coreIndex, coreIndex + 1u);
 }
 
 bool Timer::OutputLevel(Types::U32 coreIndex, Timer::Id id)

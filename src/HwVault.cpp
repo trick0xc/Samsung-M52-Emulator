@@ -68,6 +68,8 @@ struct Message
     Item items[HwVault::MAX_ITEMS];
 };
 
+namespace
+{
 struct Writer
 {
     Types::U8* out;
@@ -75,6 +77,7 @@ struct Writer
     Types::U32 used;
     bool ok;
 };
+}
 
 struct WeaverConfig
 {
@@ -1104,11 +1107,14 @@ static Types::U32 HandleFirmwareUpdate(const Message& request, Writer& response)
     return SeCode(SE_MEMORY_FAILURE);
 }
 
+namespace
+{
 struct Handler
 {
     Types::U32 command;
     Types::U32 (*serve)(const Message& request, Writer& response);
 };
+}
 
 static const Handler HANDLERS[] =
 {

@@ -3,6 +3,11 @@
 #include "Log.hpp"
 #include "Memory.hpp"
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
+#include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -111,6 +116,8 @@ const char* Surface::LastError()
     return gLastError;
 }
 
+namespace
+{
 enum class Numeric : Types::U8
 {
     Unorm,
@@ -120,6 +127,7 @@ enum class Numeric : Types::U8
     Uint,
     Sint
 };
+}
 
 struct FormatInfo
 {
@@ -234,6 +242,16 @@ static void TileBlockSize(Types::U32 format, Types::U32& width, Types::U32& heig
     {
         width = 4u;
     }
+}
+
+Types::U32 Surface::MacrotileRows(Types::U32 format)
+{
+    Types::U32 width = 0;
+    Types::U32 height = 0;
+
+    TileBlockSize(format, width, height);
+
+    return height * 4u;
 }
 
 Types::Status Surface::MinimumTiledPitchAlignment(Types::U32 format, Types::U32& alignment)
@@ -390,6 +408,21 @@ Types::Status Surface::ExpectedFlagPlane(const Surface::Desc& desc, Surface::Fla
     return Types::Status::Ok;
 }
 
+static std::atomic<Types::U32> guestHighestBankBit { Surface::A740_BANK_CONFIG.highestBankBit };
+
+Surface::BankConfig Surface::GuestBankConfig()
+{
+    Surface::BankConfig bank = Surface::A740_BANK_CONFIG;
+    bank.highestBankBit = guestHighestBankBit.load(std::memory_order_relaxed);
+
+    return bank;
+}
+
+void Surface::SetHighestBankBit(Types::U32 bit)
+{
+    guestHighestBankBit.store(bit, std::memory_order_relaxed);
+}
+
 static void YuvPlane(Types::U64 base, Types::U32 format, Types::U32 width, Types::U32 height, Types::U32 pitch, Types::U32 tileMode, bool ubwc,
                      Types::U32 metaBlockWidth, Surface::Desc& plane)
 {
@@ -401,7 +434,7 @@ static void YuvPlane(Types::U64 base, Types::U32 format, Types::U32 width, Types
     plane.tileMode = tileMode;
     plane.samples = 1u;
     plane.swap = Surface::SWAP_WZYX;
-    plane.bank = Surface::A740_BANK_CONFIG;
+    plane.bank = Surface::GuestBankConfig();
     plane.ubwc = ubwc;
     plane.address = base;
 
@@ -790,6 +823,72 @@ static Types::Status TransferLinear(Surface::View& view, bool write, Types::U32 
     return Types::Status::Ok;
 }
 
+// Um bloco inteiro de 256 bytes. Ele é feito de quadros de 4x4 pixels, e cada quadro de oito pares de pixels vizinhos na linha.
+template <Types::U32 PairBytes>
+static void TransferBlock(Types::U8* block, bool write, Types::U32 width, Types::U32 height, Types::U8* host, Types::U64 hostPitch)
+{
+    static constexpr Types::U32 PAIR_ROW[8] = { 0u, 1u, 0u, 1u, 2u, 3u, 2u, 3u };
+    static constexpr Types::U32 PAIR_COLUMN[8] = { 0u, 0u, 1u, 1u, 0u, 0u, 1u, 1u };
+
+    for (Types::U32 row = 0; row < height / 4u; ++row)
+    {
+        for (Types::U32 column = 0; column < width / 4u; ++column)
+        {
+            Types::U8* quad = block + static_cast<Types::U64>(column | (row << 3)) * PairBytes * 8u;
+            Types::U8* corner = host + static_cast<Types::U64>(row) * 4u * hostPitch + static_cast<Types::U64>(column) * PairBytes * 2u;
+
+            for (Types::U32 pair = 0; pair < 8u; ++pair)
+            {
+                Types::U8* pixels = corner + PAIR_ROW[pair] * hostPitch + PAIR_COLUMN[pair] * PairBytes;
+
+                if (write) std::memcpy(quad + pair * PairBytes, pixels, PairBytes);
+                else std::memcpy(pixels, quad + pair * PairBytes, PairBytes);
+            }
+        }
+    }
+}
+
+#if defined(__SSE2__)
+// O caso de 4 bytes por pixel, que é quase toda a interface: 16x4 pixels, um quadro de 4x4 por vez.
+static void TransferBlock32(Types::U8* block, bool write, Types::U8* host, Types::U64 hostPitch)
+{
+    for (Types::U32 column = 0; column < 4u; ++column)
+    {
+        __m128i* quad = reinterpret_cast<__m128i*>(block + column * 64u);
+
+        for (Types::U32 half = 0; half < 2u; ++half)
+        {
+            __m128i* upper = reinterpret_cast<__m128i*>(host + half * 2u * hostPitch + column * 16u);
+            __m128i* lower = reinterpret_cast<__m128i*>(host + (half * 2u + 1u) * hostPitch + column * 16u);
+            const __m128i first = _mm_loadu_si128(write ? upper : quad + half * 2u);
+            const __m128i second = _mm_loadu_si128(write ? lower : quad + half * 2u + 1u);
+
+            _mm_storeu_si128(write ? quad + half * 2u : upper, _mm_unpacklo_epi64(first, second));
+            _mm_storeu_si128(write ? quad + half * 2u + 1u : lower, _mm_unpackhi_epi64(first, second));
+        }
+    }
+}
+#endif
+
+static bool TransferWholeBlock(const Surface::View& view, Types::U8* block, bool write, Types::U8* host, Types::U64 hostPitch)
+{
+    if (view.splitChannels) return false;
+
+    switch (view.bytesPerPixel)
+    {
+        case 1u: TransferBlock<2u>(block, write, view.blockWidth, view.blockHeight, host, hostPitch); return true;
+        case 2u: TransferBlock<4u>(block, write, view.blockWidth, view.blockHeight, host, hostPitch); return true;
+#if defined(__SSE2__)
+        case 4u: TransferBlock32(block, write, host, hostPitch); return true;
+#else
+        case 4u: TransferBlock<8u>(block, write, view.blockWidth, view.blockHeight, host, hostPitch); return true;
+#endif
+        case 8u: TransferBlock<16u>(block, write, view.blockWidth, view.blockHeight, host, hostPitch); return true;
+        case 16u: TransferBlock<32u>(block, write, view.blockWidth, view.blockHeight, host, hostPitch); return true;
+        default: return false;
+    }
+}
+
 static Types::Status TransferTiled(Surface::View& view, bool write, Types::U32 x, Types::U32 y, Types::U32 width, Types::U32 height,
                                    Types::U8* host, Types::U64 hostPitch)
 {
@@ -814,6 +913,22 @@ static Types::Status TransferTiled(Surface::View& view, bool write, Types::U32 x
             const Types::U64 address = view.desc.address + BlockOffset(view, blockX, blockY);
             const bool covered = columnStart == left && columnEnd == left + view.blockWidth && rowStart == top &&
                                  rowEnd == top + view.blockHeight;
+
+            if (covered)
+            {
+                // Direto na memória do guest, sem passar pelo bloco intermediário.
+                Types::U8* direct = write ? (view.access.mapWrite != nullptr ? view.access.mapWrite(view.access.context, address, Surface::TILE_BLOCK_BYTES) : nullptr)
+                                          : (view.access.map != nullptr
+                                                 ? const_cast<Types::U8*>(view.access.map(view.access.context, address, Surface::TILE_BLOCK_BYTES))
+                                                 : nullptr);
+
+                if (direct != nullptr && TransferWholeBlock(view, direct, write, host + static_cast<Types::U64>(top - y) * hostPitch +
+                                                                                     static_cast<Types::U64>(left - x) * bytesPerPixel, hostPitch))
+                {
+                    continue;
+                }
+            }
+
             const Types::U8* mapped = !write && view.access.map ? view.access.map(view.access.context, address, Surface::TILE_BLOCK_BYTES) : nullptr;
             const Types::U8* stored = mapped ? mapped : block;
 

@@ -80,6 +80,22 @@ bool Arm32Internal::ExecuteFloating(Arm32Internal::Context& context, Types::U32 
         else WriteSingle(state, single, state.r[rt]);
         return true;
     }
+    if ((bits & 0x0FE00FD0) == 0x0C400A10)
+    {
+        const Types::U32 single = (instruction & 15) * 2 + ((instruction >> 5) & 1);
+        if (rt == 15 || rn == 15 || single == 31) return false;
+        if (load)
+        {
+            state.r[rt] = ReadSingle(state, single);
+            state.r[rn] = ReadSingle(state, single + 1);
+        }
+        else
+        {
+            WriteSingle(state, single, state.r[rt]);
+            WriteSingle(state, single + 1, state.r[rn]);
+        }
+        return true;
+    }
     if ((bits & 0x0FE00FD0) == 0x0C400B10)
     {
         if (rt == 15 || rn == 15) return false;

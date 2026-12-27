@@ -25,11 +25,22 @@ namespace Peripherals
     static constexpr Types::U32 PRNG_LFSR_CFG_CLOCKS = 0x0000DDDDu;
 
     static constexpr Types::U32 UFS_PHY_REG_WORDS = 0x800u;
+#if defined(DM2Q_SOC_YUPIK)
+    // QMP v4 do Yupik (qcom,ufs-phy-qmp-v4-yupik), offsets das funções ufs_qcom_phy_qmp_v4_* do kernel do M52:
+    // start_serdes 0xC00, power_control 0xC04, ctrl_rx_linecfg 0xD48, is_pcs_ready 0xD80 (bit 0, espera até 1 s).
+    // SW_RESET em 0xC08 é inferido (o passo do PCS); o modelo não o usa.
+    static constexpr Types::U64 UFS_PHY_PHY_START = 0x0C00ull;
+    static constexpr Types::U64 UFS_PHY_POWER_DOWN_CONTROL = 0x0C04ull;
+    static constexpr Types::U64 UFS_PHY_SW_RESET = 0x0C08ull;
+    static constexpr Types::U64 UFS_PHY_LINECFG_DISABLE = 0x0D48ull;
+    static constexpr Types::U64 UFS_PHY_PCS_READY_STATUS = 0x0D80ull;
+#else
     static constexpr Types::U64 UFS_PHY_PHY_START = 0x0400ull;
     static constexpr Types::U64 UFS_PHY_POWER_DOWN_CONTROL = 0x0404ull;
     static constexpr Types::U64 UFS_PHY_SW_RESET = 0x0408ull;
     static constexpr Types::U64 UFS_PHY_LINECFG_DISABLE = 0x057Cull;
     static constexpr Types::U64 UFS_PHY_PCS_READY_STATUS = 0x05A8ull;
+#endif
     static constexpr Types::U32 UFS_PHY_PCS_READY = 1u << 0;
 
     static constexpr Types::U32 QMP_MAGIC = 0x4D41494Cu;
@@ -65,8 +76,11 @@ namespace Peripherals
     static constexpr Types::U32 IPCC_CLIENT_SHIFT = 16u;
     static constexpr Types::U32 IPCC_SIGNAL_MASK = 0xFFFFu;
     static constexpr Types::U32 IPCC_CLIENT_TME = 23u;
+    // M52 (dtb): qcom,qmp-aop rings and listens through the IPCC, mboxes and interrupts <&ipcc 0 0>.
+    static constexpr Types::U32 IPCC_CLIENT_AOP = 0u;
+    static constexpr Types::U32 IPCC_SIGNAL_AOP_QMP = 0u;
     static constexpr Types::U32 IPCC_SIGNAL_GLINK_QMP = 0u;
-    static constexpr Types::U32 IPCC_KNOWN_ID_COUNT = 10u;
+    static constexpr Types::U32 IPCC_KNOWN_ID_COUNT = 12u;
 
     static constexpr Types::U64 TME_UCORE_MBOX_OFFSET = 0x0100ull;
     static constexpr Types::U64 TME_MCORE_MBOX_OFFSET = 0x0900ull;
@@ -136,7 +150,13 @@ namespace Peripherals
     static constexpr Types::U64 TSENS_TM_CRIT_THRESHOLD = 0x0060ull;
     static constexpr Types::U64 TSENS_TM_SENSOR_STATUS = 0x00A0ull;
     static constexpr Types::U64 TSENS_TM_TRDY = 0x00E4ull;
+#if defined(DM2Q_SOC_YUPIK)
+    // The M52's tsens2xxx driver (5.4) waits for TRDY bit 3, first round complete, and BUG()s when it
+    // never comes; bit 0 is kept as kalama has it.
+    static constexpr Types::U32 TSENS_TRDY_READY = (1u << 3) | (1u << 0);
+#else
     static constexpr Types::U32 TSENS_TRDY_READY = 1u << 0;
+#endif
     static constexpr Types::U32 TSENS_SN_TEMP_MASK = 0x0FFFu;
     static constexpr Types::U32 TSENS_SN_MIN_STATUS = 1u << 16;
     static constexpr Types::U32 TSENS_SN_LOWER_STATUS = 1u << 17;

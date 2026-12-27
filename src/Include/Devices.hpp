@@ -35,6 +35,8 @@ namespace Devices
         Ddrss,
         Bluetooth,
         Usb,
+        // M52 only (LpassAudio.hpp).
+        LpassAudio,
         Count
     };
 

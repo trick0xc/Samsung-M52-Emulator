@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CpuState.hpp"
+#include "Interpreter.hpp"
 #include "Types.hpp"
 
 // AArch32 user mode (EL0) on the interpreter backend, as on a core that implements AArch32 at
@@ -20,6 +21,8 @@ namespace Aarch32
 
     // Runs one AArch32 instruction, or takes the interrupt or exception that stops it.
     Types::Status Step(CpuState::Core& core);
+    // As Interpreter::RunBurst, for a core that is in AArch32.
+    Interpreter::Burst RunBurst(CpuState::Core& core, Types::U64 budget);
 
     // Ends AArch32 execution for an exception: writes the AArch32 registers back into the AArch64
     // view and returns what the exception saves in SPSR_EL1 and ELR_EL1.

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -53,6 +54,100 @@ static std::vector<RecordedPage> recordPages;
 static std::unordered_set<Types::U64> recordSeen;
 static Types::U64 recordedPages;
 
+static std::mutex ringMutex;
+static std::FILE* ringStream;
+static bool ringOpened;
+static bool ringActive;
+static Types::U32 ringLimit;
+static Types::U32 ringSubmits;
+static std::unordered_map<Types::U64, Types::U64> ringMapped; // (tabela ^ página) -> página física já descrita no arquivo
+static std::unordered_map<Types::U64, Types::U64> ringContent; // página física -> resumo do que o repetidor já tem
+static std::unordered_map<Types::U64, const Types::U8*> ringTouched;
+
+static Types::U64 PageDigest(const Types::U8* host)
+{
+    Types::U64 hash = 0xCBF29CE484222325ull;
+
+    for (Types::U32 offset = 0; offset < GpuMemory::PAGE_BYTES; offset += 8u)
+    {
+        Types::U64 word = 0;
+
+        std::memcpy(&word, host + offset, 8u);
+        hash = (hash ^ word) * 0x9FB21C651E98DF25ull;
+        hash ^= hash >> 29;
+    }
+
+    return hash;
+}
+
+static void RememberRing(Types::U64 page, Types::U64 physical, const Types::U8* host)
+{
+    std::lock_guard<std::mutex> lock(ringMutex);
+
+    const Types::U64 key = page ^ (livePageTable * 0x9E3779B97F4A7C15ull);
+    auto mapped = ringMapped.find(key);
+    const bool described = mapped != ringMapped.end() && mapped->second == physical;
+    const bool touched = !ringTouched.emplace(physical, host).second;
+    const Types::U64 digest = touched ? 0u : PageDigest(host);
+    auto content = ringContent.find(physical);
+    const bool known = touched || (content != ringContent.end() && content->second == digest);
+
+    if (described && known) return;
+
+    const GpuMemory::RingPage entry = { livePageTable, page, physical, known ? 0u : GpuMemory::PAGE_BYTES };
+    const Types::U32 type = GpuMemory::RING_PAGE;
+
+    std::fwrite(&type, sizeof(type), 1, ringStream);
+    std::fwrite(&entry, sizeof(entry), 1, ringStream);
+
+    if (!known) std::fwrite(host, 1, GpuMemory::PAGE_BYTES, ringStream);
+
+    ringMapped[key] = physical;
+}
+
+void GpuMemory::BeginRingRecord()
+{
+    if (!ringOpened)
+    {
+        ringOpened = true;
+
+        const char* path = std::getenv(GpuMemory::RECORD_RING_ENV);
+        const char* limit = std::getenv(GpuMemory::RECORD_RING_MAX_ENV);
+
+        if (path != nullptr && path[0] != '\0') ringStream = std::fopen(path, "wb");
+
+        ringLimit = limit != nullptr ? static_cast<Types::U32>(std::strtoul(limit, nullptr, 0)) : 0xFFFFFFFFu;
+
+        if (ringStream != nullptr) std::fwrite(&GpuMemory::RING_MAGIC, sizeof(Types::U32), 1, ringStream);
+    }
+
+    ringTouched.clear();
+    ringActive = ringStream != nullptr && ringSubmits < ringLimit;
+}
+
+void GpuMemory::EndRingRecord(const GpuMemory::RingSubmit& submit, const Types::U32* words)
+{
+    if (!ringActive) return;
+
+    const Types::U32 type = GpuMemory::RING_SUBMIT;
+
+    std::fwrite(&type, sizeof(type), 1, ringStream);
+    std::fwrite(&submit, sizeof(submit), 1, ringStream);
+    std::fwrite(words, sizeof(Types::U32), submit.dwords, ringStream);
+    std::fflush(ringStream);
+
+    for (const auto& entry : ringTouched) ringContent[entry.first] = PageDigest(entry.second);
+
+    ringTouched.clear();
+    ringActive = false;
+
+    if (++ringSubmits < ringLimit) return;
+
+    std::fclose(ringStream);
+    ringStream = nullptr;
+    LOG_INFO(Log::Category::Device, "gpu: ring recording finished after %u submissions", ringSubmits);
+}
+
 static Types::U32 SlotFor(Types::U64 page)
 {
     Types::U64 mixed = page >> 12;
@@ -83,7 +178,11 @@ static Types::U8* ResolveLive(Types::U64 page)
     if ((physical & GpuMemory::PAGE_OFFSET_MASK) != 0ull) return nullptr;
     if (!Memory::IsRam(physical) || !Memory::IsRam(physical + GpuMemory::PAGE_OFFSET_MASK)) return nullptr;
 
-    return static_cast<Types::U8*>(Memory::ResolveHost(physical, GpuMemory::PAGE_BYTES));
+    Types::U8* host = static_cast<Types::U8*>(Memory::ResolveHost(physical, GpuMemory::PAGE_BYTES));
+
+    if (ringActive && host != nullptr) RememberRing(page, physical, host);
+
+    return host;
 }
 
 static Types::U8* LivePage(void* opaque, Types::U64 page, bool write)
@@ -220,6 +319,11 @@ bool GpuMemory::Read(const Space& space, Types::U64 iova, void* data, Types::U64
 Types::U64 GpuMemory::WriteGeneration()
 {
     return writeGeneration.load(std::memory_order_relaxed);
+}
+
+void GpuMemory::NoteWrite()
+{
+    writeGeneration.store(writeGeneration.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
 }
 
 bool GpuMemory::Write(const Space& space, Types::U64 iova, const void* data, Types::U64 bytes)

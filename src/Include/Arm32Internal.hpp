@@ -40,5 +40,8 @@ namespace Arm32Internal
     bool ExecuteThumbWide(Context& context, Types::U32 instruction);
     bool ExecuteVfp(Context& context, Types::U32 instruction);
     bool ExecuteNeon(Context& context, Types::U32 instruction);
+    bool ExecuteNeonBridge(Context& context, Types::U32 instruction);
+    bool ExecuteDspArm(Context& context, Types::U32 instruction);
+    bool ExecuteDspThumb(Context& context, Types::U32 instruction);
     bool ExecuteFloating(Context& context, Types::U32 instruction);
 }

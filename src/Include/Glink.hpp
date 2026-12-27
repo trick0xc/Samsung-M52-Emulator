@@ -2,7 +2,10 @@
 
 #include "Fastrpc.hpp"
 #include "Ssc.hpp"
+#include "StateBlob.hpp"
 #include "Types.hpp"
+
+#include <vector>
 
 namespace Glink
 {
@@ -47,12 +50,17 @@ namespace Glink
     static constexpr Types::U32 SPSS_IPCC_CLIENT = 0x10u;
     static constexpr Types::U32 SPSS_IPCC_SIGNAL = 0u;
     static constexpr Types::U32 SPSS_CFG_BYTES = 24u;
+    static constexpr Types::U32 WPSS_IPCC_CLIENT = 0x18u;
+    static constexpr Types::U32 WPSS_IPCC_SIGNAL = 0u;
 
     static constexpr Types::U32 LOCAL_INTENT_DEPTH = 96u;
     static constexpr Types::U32 LOCAL_INTENT_SIZE = 4096u;
     static constexpr Types::U32 CDSP_INTENT_DEPTH = 16u;
     static constexpr Types::U32 SPSS_INTENT_DEPTH = 8u;
     static constexpr Types::U32 SPSS_INTENT_SIZE = 1024u;
+    // The Wi-Fi driver downloads its board file in QMI messages of a little over 6 KiB.
+    static constexpr Types::U32 WPSS_INTENT_DEPTH = 8u;
+    static constexpr Types::U32 WPSS_INTENT_SIZE = 8192u;
     static constexpr Types::U32 PEER_INTENT_SLOTS = 256u;
     static constexpr Types::U32 PEER_ADVERTISED_COUNT = 20u;
     static constexpr Types::U32 PEER_ADVERTISED_SIZE = 512u;
@@ -79,6 +87,8 @@ namespace Glink
     static constexpr Types::U16 SERVREG_STATE_UPDATED_IND_ID = 0x0022u;
     static constexpr Types::U16 SERVREG_SET_ACK_REQ = 0x0023u;
     static constexpr Types::U32 SERVREG_SERVICE_STATE_UP = 0x1FFFFFFFu;
+    static constexpr Types::U32 SLIMBUS_SERVICE = 0x301u;
+    static constexpr Types::U32 SLIMBUS_PORT = 5u;
     static constexpr Types::U32 QMI_HEADER_BYTES = 7u;
     static constexpr Types::U32 QMI_TYPE_REQUEST = 0u;
     static constexpr Types::U32 QMI_TYPE_RESPONSE = 2u;
@@ -95,7 +105,8 @@ namespace Glink
         Adsp = 0,
         Cdsp = 1,
         Spss = 2,
-        Count = 3
+        Wpss = 3,
+        Count = 4
     };
 
     enum class Decode : Types::U32
@@ -124,11 +135,15 @@ namespace Glink
 
     using SpssReceiver = void (*)(void* context, const char* channel, const Types::U8* data, Types::U32 length);
     using SpssService = void (*)(void* context);
+    using WpssReceiver = void (*)(void* context, const Types::U8* packet, Types::U32 length);
+    using WpssOpened = void (*)(void* context);
 
     Types::Status Initialise();
     void Shutdown();
 
     void SetSpssFirmware(SpssReceiver receiver, SpssService service, void* context);
+    // The Wi-Fi subsystem has one channel, IPCRTR: whole QRTR packets go to its firmware model.
+    void SetWpssFirmware(WpssReceiver receiver, WpssOpened opened, void* context);
     bool SendNamed(Edge edge, const char* channel, const void* data, Types::U32 length);
     bool ChannelOpenByName(Edge edge, const char* channel);
 
@@ -138,6 +153,8 @@ namespace Glink
     void Reset(Edge edge);
     void Poll();
     void Service();
+    // Only the APR packets that are due: the interpreter calls it between slices, where Service is not called.
+    void ServiceApr();
     void Doorbell(Types::U32 clientId, Types::U32 signalId);
 
     Types::U32 ChannelCount(Edge edge);
@@ -180,7 +197,8 @@ namespace Glink
     Types::U32 UnroutedDataCount();
     Types::U32 GprLostReplyCount();
 
-    static constexpr Types::U32 SNAPSHOT_EDGE_COUNT = static_cast<Types::U32>(Edge::Count);
+    // The Wi-Fi edge came later and is saved with the Wi-Fi module, so the layout of this one never changed.
+    static constexpr Types::U32 SNAPSHOT_EDGE_COUNT = static_cast<Types::U32>(Edge::Wpss);
 
     struct SavedChannel
     {
@@ -275,4 +293,6 @@ namespace Glink
 
     void SaveState(SavedState& state);
     bool RestoreState(const SavedState& state);
+    void SaveWpssState(std::vector<Types::U8>& blob);
+    bool RestoreWpssState(StateBlob::Cursor& cursor);
 }

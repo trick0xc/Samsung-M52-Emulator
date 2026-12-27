@@ -46,6 +46,9 @@ namespace Timer
 
     Types::U64 NextDeadlineNanos();
     Types::U64 NextFutureDeadlineNanos();
+    Types::U64 NextFutureDeadlineNanosOf(Types::U32 coreIndex);
+    // The next guest time a device has something to deliver, so that an idle machine does not skip past it. NO_DEADLINE clears it.
+    void SetDeviceDeadline(Types::U64 nanos);
     Types::U64 TicksToNanos(Types::U64 ticks);
     Types::U64 NanosToTicks(Types::U64 nanos);
 

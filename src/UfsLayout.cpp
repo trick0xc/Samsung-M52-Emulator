@@ -9,6 +9,8 @@
 #include <cstring>
 #include <vector>
 
+namespace
+{
 struct Extent
 {
     Types::U64 firstLba;
@@ -16,6 +18,7 @@ struct Extent
     Types::U64 backingOffset;
     char name[UfsLayout::NAME_BYTES / 2 + 1];
 };
+}
 
 struct UsageRange
 {
@@ -271,13 +274,25 @@ Types::Status UfsLayout::Build(UfsLayout::ReadFunction read)
 
         char name[UfsLayout::NAME_BYTES / 2 + 1];
         EntryName(entry, name, sizeof(name));
-        current = StartingLun(name, current);
+
+        const Types::U64 attributes = Load64(entry + 48);
+
+        if ((attributes & UfsLayout::LUN_TAG_VALID) != 0)
+        {
+            current = static_cast<Types::U32>((attributes >> UfsLayout::LUN_TAG_SHIFT) & UfsLayout::LUN_TAG_MASK);
+            if (current >= UfsLayout::MAX_LUNS) return Types::Status::Unsupported;
+        }
+        else
+        {
+            current = StartingLun(name, current);
+        }
 
         VirtualLun& lun = luns[current];
         if (lun.partitionCount >= UfsLayout::ENTRY_COUNT) return Types::Status::OutOfMemory;
 
         Types::U8* stored = lun.entries + lun.partitionCount * UfsLayout::ENTRY_BYTES;
         std::memcpy(stored, entry, UfsLayout::ENTRY_BYTES);
+        Store64(stored + 48, attributes & ~(UfsLayout::LUN_TAG_VALID | (UfsLayout::LUN_TAG_MASK << UfsLayout::LUN_TAG_SHIFT)));
         ApplyTypeGuid(name, stored);
         lun.extents[lun.partitionCount].blocks = lastLba - firstLba + 1;
         lun.extents[lun.partitionCount].backingOffset = firstLba * UfsLayout::BLOCK_BYTES;

@@ -88,7 +88,12 @@ static bool SourceView(const Types::U32* regs, const GpuMemory::Space& space, Su
             return false;
         }
 
-        const GpuSurface::Target target = GpuSurface::GmemTarget(format, offset, pitch / bytes, ((bin >> 8) & 0x7Fu) << 4);
+        // O driver do M52 troca o GRAS_SC_BIN_CNTL só para o blit, por um ladrilho mais baixo que o desenhado. A GMEM é linear, então
+        // a altura que vale é a das linhas pedidas.
+        const float window = static_cast<float>((regs[GpuRegs::TPL1_A2D_WINDOW_OFFSET] >> 16) & 0x3FFFu);
+        const float last = std::floor(Fixed(regs[GpuRegs::GRAS_A2D_SRC_YMAX]) - window);
+        const Types::U32 rows = last >= 0.0f ? static_cast<Types::U32>(last) + 1u : 0u;
+        const GpuSurface::Target target = GpuSurface::GmemTarget(format, offset, pitch / bytes, std::max(((bin >> 8) & 0x7Fu) << 4, rows));
 
         return GpuSurface::Open(target, space, view, "2d blit gmem source");
     }

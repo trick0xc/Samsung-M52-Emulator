@@ -11,6 +11,8 @@
 #include "UfsLayout.hpp"
 #include "HostOs.hpp"
 
+#include <algorithm>
+#include <unordered_map>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
@@ -117,6 +119,12 @@ static std::atomic<bool> stateGuard{false};
 
 static int backingFd = -1;
 static bool backingReadOnly = false;
+// DM2Q_DISK_VOLATILE=1 with a read-only disk: the guest's writes are kept in memory and lost when the run ends, for test runs
+// that must not touch the image but in which the guest has to be able to write.
+static bool backingVolatile = false;
+static std::mutex volatileLock;
+static std::unordered_map<Types::U64, std::vector<Types::U8>> volatileBlocks;
+static constexpr Types::U64 VOLATILE_BLOCK_BYTES = 4096;
 static char backingPathStorage[512];
 
 static constexpr Types::U64 MAX_TRANSFER_BYTES = 8ull * 1024ull * 1024ull;
@@ -384,7 +392,7 @@ static bool IsWellKnownLun(Types::U32 lun)
     return lun == Ufs::WLUN_BOOT || lun == Ufs::WLUN_RPMB || lun == Ufs::WLUN_DEVICE || lun == Ufs::WLUN_REPORT_LUNS;
 }
 
-static bool ImageRead(Types::U64 offset, void* destination, Types::U64 length)
+static bool FileRead(Types::U64 offset, void* destination, Types::U64 length)
 {
     if (backingFd < 0) return false;
 
@@ -402,6 +410,54 @@ static bool ImageRead(Types::U64 offset, void* destination, Types::U64 length)
         }
 
         done += static_cast<Types::U64>(got);
+    }
+
+    return true;
+}
+
+static bool ImageRead(Types::U64 offset, void* destination, Types::U64 length)
+{
+    if (!FileRead(offset, destination, length)) return false;
+    if (!backingVolatile || length == 0) return true;
+
+    const std::lock_guard<std::mutex> guard(volatileLock);
+
+    for (Types::U64 block = offset / VOLATILE_BLOCK_BYTES; block * VOLATILE_BLOCK_BYTES < offset + length; ++block)
+    {
+        const auto found = volatileBlocks.find(block);
+        if (found == volatileBlocks.end()) continue;
+
+        const Types::U64 base = block * VOLATILE_BLOCK_BYTES;
+        const Types::U64 from = std::max(base, offset);
+        const Types::U64 to = std::min(base + VOLATILE_BLOCK_BYTES, offset + length);
+
+        std::memcpy(static_cast<Types::U8*>(destination) + (from - offset), found->second.data() + (from - base), to - from);
+    }
+
+    return true;
+}
+
+static bool VolatileWrite(Types::U64 offset, const Types::U8* source, Types::U64 length)
+{
+    const std::lock_guard<std::mutex> guard(volatileLock);
+
+    while (length != 0)
+    {
+        const Types::U64 block = offset / VOLATILE_BLOCK_BYTES;
+        const Types::U64 inside = offset % VOLATILE_BLOCK_BYTES;
+        const Types::U64 chunk = std::min(VOLATILE_BLOCK_BYTES - inside, length);
+        std::vector<Types::U8>& bytes = volatileBlocks[block];
+
+        if (bytes.empty())
+        {
+            bytes.resize(VOLATILE_BLOCK_BYTES);
+            if (chunk != VOLATILE_BLOCK_BYTES && !FileRead(block * VOLATILE_BLOCK_BYTES, bytes.data(), VOLATILE_BLOCK_BYTES)) return false;
+        }
+
+        std::memcpy(bytes.data() + inside, source, chunk);
+        source += chunk;
+        offset += chunk;
+        length -= chunk;
     }
 
     return true;
@@ -436,6 +492,8 @@ static bool OverlaySplit(Types::U64 offset, Types::U64 length, Types::U64& start
 
 static bool HostWrite(Types::U64 offset, const void* source, Types::U64 length)
 {
+    if (backingVolatile) return VolatileWrite(offset, static_cast<const Types::U8*>(source), length);
+
     const Types::U8* cursor = static_cast<const Types::U8*>(source);
     Types::U64 done = 0;
 
@@ -463,6 +521,9 @@ static bool PunchHole(Types::U64 offset, Types::U64 length)
 
 static bool ZeroFill(Types::U64 offset, Types::U64 length)
 {
+    // Discarded blocks may read back as anything: leaving them alone keeps a trim of the whole disk out of memory.
+    if (backingVolatile) return true;
+
     if (offset % Ufs::DISCARD_ALIGNMENT == 0 && length % Ufs::DISCARD_ALIGNMENT == 0 && PunchHole(offset, length)) return true;
 
     static const Types::U8 zeros[65536] = {};
@@ -619,8 +680,8 @@ static void BuildInquiryStandard(Types::U8* data)
     data[7] = 0x02;
 
     std::memcpy(&data[8], "SAMSUNG ", 8);
-    std::memcpy(&data[16], "KLUDG4UHDC-B0E1 ", 16);
-    std::memcpy(&data[32], "0100", 4);
+    std::memcpy(&data[16], Ufs::INQUIRY_PRODUCT, 16);
+    std::memcpy(&data[32], Ufs::INQUIRY_REVISION, 4);
 }
 
 static Types::U32 BuildInquiry(const Types::U8* cdb, Types::U8* data)
@@ -956,6 +1017,9 @@ static void HandleScsiCommand(UfsTransfer& transfer, Types::GuestPhys ucdAddress
 
                     if (!stored)
                     {
+                        LOG_WARN(Log::Category::Device, "ufs: write lba %llu blocks %llu not stored: transformed %u header 0x%08x config 0x%08x key %u",
+                                 static_cast<unsigned long long>(lba), static_cast<unsigned long long>(transferBlocks), transformed ? 1u : 0u,
+                                 LoadLe32(transfer.utrd), transfer.cryptoConfig, transfer.keyActive ? 1u : 0u);
                         SetSense(response, responseLength, Ufs::SENSE_KEY_MEDIUM_ERROR, Ufs::ASC_WRITE_FAULT, 0x00);
                         break;
                     }
@@ -1018,7 +1082,7 @@ static Types::U32 BuildDeviceDescriptor(Types::U8* descriptor)
     descriptor[3] = 0x03;
     descriptor[6] = static_cast<Types::U8>(Ufs::NUM_LUNS);
     if (UfsLayout::Active()) descriptor[Ufs::DEVICE_BOOT_ENABLE_OFFSET] = 0x01;
-    StoreBe16(&descriptor[Ufs::DEVICE_SPEC_VERSION_OFFSET], Ufs::SPEC_VERSION_UFS_4_0);
+    StoreBe16(&descriptor[Ufs::DEVICE_SPEC_VERSION_OFFSET], Ufs::DEVICE_SPEC_VERSION);
     descriptor[19] = 0x01;
     descriptor[24] = 0x01;
     descriptor[25] = 0xCE;
@@ -1026,7 +1090,7 @@ static Types::U32 BuildDeviceDescriptor(Types::U8* descriptor)
     descriptor[Ufs::DEVICE_UD_CONFIG_LENGTH_OFFSET] = static_cast<Types::U8>(Ufs::CONFIG_UNIT_BYTES);
     descriptor[32] = 0x08;
     descriptor[35] = 0x01;
-    StoreBe32(&descriptor[Ufs::DEVICE_EXT_FEATURES_OFFSET], Ufs::EXT_FEATURE_WRITE_BOOSTER);
+    StoreBe32(&descriptor[Ufs::DEVICE_EXT_FEATURES_OFFSET], Ufs::DEVICE_EXT_FEATURES);
     descriptor[Ufs::DEVICE_WB_PRESERVE_USER_SPACE_OFFSET] = 0x01;
     descriptor[Ufs::DEVICE_WB_BUFFER_TYPE_OFFSET] = static_cast<Types::U8>(Ufs::WB_BUFFER_TYPE_SHARED);
     StoreBe32(&descriptor[Ufs::DEVICE_WB_SHARED_ALLOC_UNITS_OFFSET], Ufs::WB_ALLOC_UNITS);
@@ -1259,6 +1323,11 @@ static void PrepareTransfer(Types::U32 slot, UfsTransfer& transfer)
 
     transfer.cryptoConfig = state.iceCryptoCfg[keyslot];
     transfer.keyActive = Scm::ReadIceSlot(Scm::IceMapSlot(keyslot), transfer.key);
+
+#if defined(DM2Q_SOC_YUPIK)
+    // No M52 o kernel não escreve o CRYPTOCFG: é o TrustZone que liga o slot, com a máscara de unidade de dados que veio na chamada.
+    if (transfer.keyActive && transfer.cryptoConfig == 0u) transfer.cryptoConfig = 0x80000000u | (transfer.key.dataUnitSize & 0xFFu);
+#endif
 }
 
 static void ExecuteTransfer(UfsTransfer& transfer)
@@ -1787,7 +1856,8 @@ static Types::Status OpenBackingLocked(const char* path, bool readOnly)
     }
 
     backingFd = fd;
-    backingReadOnly = readOnly;
+    backingVolatile = readOnly && std::getenv("DM2Q_DISK_VOLATILE") != nullptr;
+    backingReadOnly = readOnly && !backingVolatile;
 
     std::size_t copied = 0;
     while (path[copied] != '\0' && copied + 1 < sizeof(backingPathStorage))
@@ -1803,7 +1873,7 @@ static Types::Status OpenBackingLocked(const char* path, bool readOnly)
     Types::U64 efsLength = 0;
 
     if (UfsLayout::FindRange(EfsOverlay::PARTITION, efsOffset, efsLength) &&
-        !EfsOverlay::Attach(backingPathStorage, backingReadOnly, efsOffset, efsLength, ImageRead))
+        !EfsOverlay::Attach(backingPathStorage, readOnly, efsOffset, efsLength, ImageRead))
     {
         LOG_ERROR(Log::Category::Device, "ufs: the efs overlay for %s could not be opened", backingPathStorage);
         CloseBackingLocked();
@@ -1813,7 +1883,7 @@ static Types::Status OpenBackingLocked(const char* path, bool readOnly)
     RefreshLunsLocked();
 
     LOG_INFO(Log::Category::Device, "ufs: lun 0 backed by %s, %llu blocks of %u bytes%s", backingPathStorage,
-             static_cast<unsigned long long>(state.lus[0].blockCount), Ufs::BLOCK_SIZE, backingReadOnly ? " (read only)" : "");
+             static_cast<unsigned long long>(state.lus[0].blockCount), Ufs::BLOCK_SIZE, backingVolatile ? " (writes kept in memory)" : backingReadOnly ? " (read only)" : "");
 
     return Types::Status::Ok;
 }

@@ -9,6 +9,7 @@ bool HostGpu::Available() { return false; }
 bool HostGpu::ScaleRgba(const Types::U8*, Types::U8*, const Scale&) { return false; }
 
 bool GpuMetal::Enabled() { return false; }
+void GpuMetal::SetActive(bool) {}
 Types::U8* GpuMetal::GmemStorage(Types::U64) { return nullptr; }
 bool GpuMetal::Draw(const GpuMemory::Space&, const DrawRequest&) { return false; }
 bool GpuMetal::Dispatch(const GpuMemory::Space&, const DispatchRequest&) { return false; }
@@ -33,10 +34,17 @@ bool GpuMetal::Copy(const GpuMemory::Space&, Surface::View&, Types::U32, Types::
     return false;
 }
 
+void GpuMetal::BeginSubmission(const GpuMemory::Space&, Types::U64) {}
+void GpuMetal::EndSubmission() {}
+void GpuMetal::RunOnDevice(void (*work)(void*), void* opaque) { work(opaque); }
 bool GpuMetal::Pending() { return false; }
 bool GpuMetal::PendingWrites(Types::U64, Types::U64) { return false; }
 void GpuMetal::Flush() {}
-bool GpuMetal::Read(const GpuMemory::Space&, Types::U64, void*, Types::U64) { return false; }
+// Sem GPU do host não há escrita pendente: a leitura vai direto à memória do guest.
+bool GpuMetal::Read(const GpuMemory::Space& space, Types::U64 iova, void* data, Types::U64 bytes)
+{
+    return GpuMemory::Read(space, iova, data, bytes);
+}
 void GpuMetal::SetCompletionNotifier(void (*)()) {}
 Types::U64 GpuMetal::Submit() { return 0; }
 void GpuMetal::Kick() {}

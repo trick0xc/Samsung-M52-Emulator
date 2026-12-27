@@ -27,6 +27,9 @@ namespace WlanDp
     void HostRingSetup(const Types::U32* words, Types::U32 count);
     void PeerMapped(Types::U32 vdevId, Types::U32 peerId, const Types::U8* mac);
     void PeerUnmapped(Types::U32 peerId);
+    // The register the host writes when it has queued frames, and the way to send them at once.
+    bool IsTransmitDoorbell(Types::U32 address);
+    void Transmit();
     void Service();
     Stats Snapshot();
     void SaveState(std::vector<Types::U8>& blob);

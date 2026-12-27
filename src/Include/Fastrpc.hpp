@@ -56,7 +56,16 @@ namespace Fastrpc
     static constexpr Types::U32 PRIMARY_BYTES = 8u;
     static constexpr Types::U32 CLOSE_OUT_BYTES = 4u;
     static constexpr Types::U32 LOGGED_INVOKES = 128u;
+#if defined(DM2Q_SOC_YUPIK)
+    // qcom,msm_fastrpc_compute_cb* of the M52 dtb: adsprpc-smd iommus 0x1803 to 0x1805, cdsprpc-smd 0x11A1 to 0x11AE. The
+    // driver puts the low four bits of the stream above the address (smmu.cb).
+    static constexpr Types::U32 ADSP_STREAM_BASE = 0x1800u;
+    static constexpr Types::U32 CDSP_STREAM_BASE = 0x11A0u;
+#else
     static constexpr Types::U32 ADSP_STREAM_BASE = 0x1000u;
+    static constexpr Types::U32 CDSP_STREAM_BASE = 0x1960u;
+#endif
+    static constexpr Types::U32 COMPUTE_PID_FLAG = 0x80000000u;
     static constexpr Types::U32 CONTEXT_BANK_SHIFT = 32u;
     static constexpr Types::U32 CONTEXT_BANK_MASK = 0xFu;
     static constexpr Types::U64 IOVA_MASK = 0xFFFFFFFFull;
@@ -100,7 +109,13 @@ namespace Fastrpc
     };
 
     void Reset();
-    Types::U32 Invoke(const Types::U8* message, Types::U32 length, Reply* replies, Types::U32 capacity);
+    enum class Dsp : Types::U32
+    {
+        Audio = 0,
+        Compute
+    };
+
+    Types::U32 Invoke(Dsp dsp, const Types::U8* message, Types::U32 length, Reply* replies, Types::U32 capacity);
     Types::U32 HeldCount();
     bool ProcessExiting(Types::U32 pid);
     void SaveState(SavedState& state);

@@ -136,6 +136,8 @@ namespace GpuMetal
         Types::U64 refusals;
         Types::U64 pagesMapped;
         Types::U64 compiles;
+        Types::U64 compileSkips;
+        Types::U64 compilesRecalled;
         Types::U64 compileNanos;
         Types::U64 waitNanos;
         Types::U64 gpuNanos;
@@ -149,6 +151,8 @@ namespace GpuMetal
     bool Draw(const GpuMemory::Space& space, const DrawRequest& request);
 
     bool Enabled();
+    // Liga e desliga em tempo de execução, sem perder o que já está na GPU do host (o repetidor compara os dois caminhos).
+    void SetActive(bool active);
     Types::U8* GmemStorage(Types::U64 bytes);
 
     bool Fill(const GpuMemory::Space& space, Surface::View& view, Types::U32 x, Types::U32 y, Types::U32 width, Types::U32 height,
@@ -158,6 +162,13 @@ namespace GpuMetal
               Types::U32 destinationSamples, Types::U32 mode);
 
     static constexpr Types::U32 UPLOAD_RING = 3u;
+
+    // Um envio do guest começa e termina. Entre os dois o backend pode segurar na placa o que foi desenhado; no fim está tudo na RAM.
+    // "pageTable" distingue os endereços de um processo dos de outro: trocar de tabela no meio do envio é terminar e começar de novo.
+    void BeginSubmission(const GpuMemory::Space& space, Types::U64 pageTable);
+    void EndSubmission();
+    // Roda "work" na thread que fala com a GPU do host, se houver uma: um envio inteiro lá dispensa a ida e volta de cada draw.
+    void RunOnDevice(void (*work)(void* opaque), void* opaque);
 
     bool Pending();
     bool PendingWrites(Types::U64 iova, Types::U64 bytes);

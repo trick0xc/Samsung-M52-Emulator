@@ -1,9 +1,9 @@
 #include "WlanDp.hpp"
 
 #include "Log.hpp"
-#include "Memory.hpp"
 #include "NetStack.hpp"
 #include "WlanAir.hpp"
+#include "WlanBus.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +24,21 @@ namespace
     constexpr Types::U32 R2_HEAD = 0x0;
     constexpr Types::U32 R2_TAIL = 0x4;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // WCN6750: hw_srng_table_6750 of the M52's qca_cld3_qca6750.ko.
+    constexpr Types::U32 TCL_DATA_R0 = 0xA44694;
+    constexpr Types::U32 TCL_DATA_R2 = 0xA46000;
+    constexpr Types::U32 TCL_DATA_RINGS = 3;
+    constexpr Types::U32 WBM2SW_R0 = 0xA34924;
+    constexpr Types::U32 WBM2SW_R2 = 0xA370C0;
+    constexpr Types::U32 WBM2SW_RINGS = 4;
+    constexpr Types::U32 REO2SW1_R0 = 0xA381EC;
+    constexpr Types::U32 REO2SW1_R2 = 0xA3B028;
+    constexpr Types::U32 REO_CMD_R0 = 0xA380E4;
+    constexpr Types::U32 REO_CMD_R2 = 0xA3B010;
+    constexpr Types::U32 REO_STATUS_R0 = 0xA38504;
+    constexpr Types::U32 REO_STATUS_R2 = 0xA3B070;
+#else
     constexpr Types::U32 TCL_DATA_R0 = 0xA44690;
     constexpr Types::U32 TCL_DATA_R2 = 0xA46000;
     constexpr Types::U32 TCL_DATA_RINGS = 3;
@@ -36,6 +51,7 @@ namespace
     constexpr Types::U32 REO_CMD_R2 = 0xA3B020;
     constexpr Types::U32 REO_STATUS_R0 = 0xA3855C;
     constexpr Types::U32 REO_STATUS_R2 = 0xA3B078;
+#endif
 
     constexpr Types::U32 TCL_ENTRY_DWORDS = 8;
     constexpr Types::U32 TCL_HEADER_DWORDS = 1;
@@ -69,6 +85,18 @@ namespace
     constexpr Types::U32 ENCAP_NATIVE_WIFI = 1;
     constexpr Types::U32 ENCAP_ETHERNET = 2;
     constexpr Types::U32 EXTENSION_DESCRIPTOR = 1u << 0;
+    // struct tx_msdu_extension: the segmentation words, then up to six buffers of two words each.
+    constexpr Types::U32 EXTENSION_DWORDS = 18;
+    constexpr Types::U32 EXTENSION_BUFFERS = 6;
+    constexpr Types::U32 EXTENSION_FIRST_BUFFER = 6;
+    constexpr Types::U32 EXTENSION_TSO_ENABLE = 1u << 0;
+    constexpr Types::U32 EXTENSION_TCP_FLAGS_SHIFT = 7;
+    constexpr Types::U32 EXTENSION_TCP_MASK_SHIFT = 16;
+    constexpr Types::U32 IPV4_TOTAL_OFFSET = 2;
+    constexpr Types::U32 IPV4_IDENTIFIER_OFFSET = 4;
+    constexpr Types::U32 IPV6_PAYLOAD_OFFSET = 4;
+    constexpr Types::U32 TCP_SEQUENCE_OFFSET = 4;
+    constexpr Types::U32 TCP_FLAGS_OFFSET = 13;
     constexpr Types::U32 WIFI_HEADER_BYTES = 24;
     constexpr Types::U32 QOS_CONTROL_BYTES = 2;
     constexpr Types::U32 LLC_SNAP_BYTES = 8;
@@ -87,22 +115,29 @@ namespace
     constexpr Types::U32 TCP_CHECKSUM_OFFSET = 16;
     constexpr Types::U32 UDP_CHECKSUM_OFFSET = 6;
 
-    constexpr Types::U32 RX_TLV_BYTES = 0x188;
+    // The receive TLVs in front of each frame. The WCN6750's msdu_end is two words shorter than the QCA6490's, so everything
+    // after it sits 8 bytes earlier (hal_rx_*_offset_get_generic: attention 0x48, msdu_start 0x58, mpdu_start 0x84).
+#if defined(DM2Q_SOC_YUPIK)
+    constexpr Types::U32 RX_TLV_SHIFT = 8;
+#else
+    constexpr Types::U32 RX_TLV_SHIFT = 0;
+#endif
+    constexpr Types::U32 RX_TLV_BYTES = 0x188 - RX_TLV_SHIFT;
     constexpr Types::U32 RX_BUFFER_BYTES = 2048;
     constexpr Types::U32 MSDU_END_FLAGS = 0x2C;
     constexpr Types::U32 MSDU_END_FIRST = 1u << 28;
     constexpr Types::U32 MSDU_END_LAST = 1u << 29;
     constexpr Types::U32 MSDU_END_DA_MCBC = 1u << 25;
     constexpr Types::U32 MSDU_END_DA_VALID_BYTE = 0x2F;
-    constexpr Types::U32 ATTENTION_DONE = 0x5C;
+    constexpr Types::U32 ATTENTION_DONE = 0x5C - RX_TLV_SHIFT;
     constexpr Types::U32 ATTENTION_DONE_BIT = 1u << 31;
-    constexpr Types::U32 MSDU_START_LENGTH = 0x68;
-    constexpr Types::U32 MSDU_START_DECAP = 0x6C;
+    constexpr Types::U32 MSDU_START_LENGTH = 0x68 - RX_TLV_SHIFT;
+    constexpr Types::U32 MSDU_START_DECAP = 0x6C - RX_TLV_SHIFT;
     constexpr Types::U32 DECAP_ETHERNET = 2;
-    constexpr Types::U32 MPDU_START_TAG = 0x8C;
+    constexpr Types::U32 MPDU_START_TAG = 0x8C - RX_TLV_SHIFT;
     constexpr Types::U32 MPDU_START_TAG_VALUE = 0x19E;
-    constexpr Types::U32 MPDU_START_PEER_META = 0xB0;
-    constexpr Types::U32 MPDU_START_PEER_ID = 0xBA;
+    constexpr Types::U32 MPDU_START_PEER_META = 0xB0 - RX_TLV_SHIFT;
+    constexpr Types::U32 MPDU_START_PEER_ID = 0xBA - RX_TLV_SHIFT;
 
     constexpr Types::U32 REO_MSDU_COUNT_ONE = 1;
     constexpr Types::U32 REO_MSDU_FIRST = 1u << 0;
@@ -200,14 +235,14 @@ namespace
     {
         if (address == 0) return;
 
-        Memory::WriteBlock(address, &value, sizeof(value));
+        WlanBus::Write(address, &value, sizeof(value));
     }
 
     Types::U32 ReadPointer(Types::U64 address)
     {
         Types::U32 value = 0;
 
-        if (address != 0) Memory::ReadBlock(address, &value, sizeof(value));
+        if (address != 0) WlanBus::Read(address, &value, sizeof(value));
 
         return value;
     }
@@ -230,7 +265,7 @@ namespace
 
         if (next == tail) return false;
 
-        Memory::WriteBlock(ring.base + Types::U64(head) * 4, entry, entryDwords * 4);
+        WlanBus::Write(ring.base + Types::U64(head) * 4, entry, entryDwords * 4);
         head = next;
         Publish(ring.pointerAddress, head);
         Raise(ring);
@@ -340,6 +375,59 @@ namespace
         FinishTransport(ip + IPV6_HEADER_BYTES, payload, ip[6], SumBytes(ip + 8, 32, 0));
     }
 
+    // Collects the buffers of an extension descriptor. With TCP segmentation the host has already cut the stream: every
+    // descriptor is one segment, whose first buffer is a copy of the headers that the chip completes.
+    Types::U32 GatherExtension(Types::U64 address, Types::U8* frame, Types::U32 capacity)
+    {
+        Types::U32 words[EXTENSION_DWORDS] = {};
+        Types::U32 length = 0;
+
+        if (!WlanBus::Read(address, words, sizeof(words))) return 0;
+
+        for (Types::U32 index = 0; index < EXTENSION_BUFFERS; ++index)
+        {
+            const Types::U32 low = words[EXTENSION_FIRST_BUFFER + 2 * index];
+            const Types::U32 high = words[EXTENSION_FIRST_BUFFER + 2 * index + 1];
+            const Types::U32 bytes = high >> 16;
+
+            if (low == 0 || bytes == 0) break;
+            if (length + bytes > capacity) return 0;
+            if (!WlanBus::Read(Types::U64(low) | (Types::U64(high & 0xFF) << 32), frame + length, bytes)) return 0;
+
+            length += bytes;
+        }
+
+        if (!(words[0] & EXTENSION_TSO_ENABLE) || length < NetStack::ETHERNET_HEADER_BYTES + IPV4_HEADER_BYTES) return length;
+
+        Types::U8* ip = frame + NetStack::ETHERNET_HEADER_BYTES;
+        const Types::U32 available = length - NetStack::ETHERNET_HEADER_BYTES;
+        const Types::U16 etherType = static_cast<Types::U16>((frame[12] << 8) | frame[13]);
+        Types::U32 headerBytes = IPV6_HEADER_BYTES;
+
+        if (etherType == ETHERTYPE_IPV4)
+        {
+            headerBytes = (ip[0] & 0xF) * 4;
+            Store16(ip + IPV4_TOTAL_OFFSET, static_cast<Types::U16>(available));
+            Store16(ip + IPV4_IDENTIFIER_OFFSET, static_cast<Types::U16>(words[3]));
+        }
+        else
+        {
+            Store16(ip + IPV6_PAYLOAD_OFFSET, static_cast<Types::U16>(available - IPV6_HEADER_BYTES));
+        }
+
+        if (available < headerBytes + TCP_HEADER_BYTES) return length;
+
+        Types::U8* tcp = ip + headerBytes;
+        const Types::U8 mask = static_cast<Types::U8>(words[0] >> EXTENSION_TCP_MASK_SHIFT);
+        const Types::U8 flags = static_cast<Types::U8>(words[0] >> EXTENSION_TCP_FLAGS_SHIFT);
+
+        Store16(tcp + TCP_SEQUENCE_OFFSET, static_cast<Types::U16>(words[2] >> 16));
+        Store16(tcp + TCP_SEQUENCE_OFFSET + 2, static_cast<Types::U16>(words[2]));
+        tcp[TCP_FLAGS_OFFSET] = static_cast<Types::U8>((tcp[TCP_FLAGS_OFFSET] & ~mask) | (flags & mask));
+        FinishChecksums(frame, length);
+        return length;
+    }
+
     void TraceFrame(const char* direction, const Types::U8* frame, Types::U32 length)
     {
         if (!gRuntime.trace || length < NetStack::ETHERNET_HEADER_BYTES + IPV4_HEADER_BYTES) return;
@@ -388,7 +476,7 @@ namespace
         const Types::U32 offset = descriptor[3] >> 23;
         const Types::U32 encap = (descriptor[2] >> 2) & 0x3;
 
-        if ((descriptor[2] & EXTENSION_DESCRIPTOR) || buffer == 0 || length == 0 || length > RX_BUFFER_BYTES)
+        if (buffer == 0 || length == 0 || length > RX_BUFFER_BYTES)
         {
             if (gRuntime.trace) LOG_WARN(Log::Category::Device, "wlandp: tx dropped words %08x %08x %08x", descriptor[1], descriptor[2], descriptor[3]);
 
@@ -398,18 +486,20 @@ namespace
 
         Types::U8 frame[RX_BUFFER_BYTES];
         Types::U8 ethernet[NetStack::MAX_FRAME_BYTES];
+        Types::U32 frameLength = length;
 
-        Memory::ReadBlock(buffer + offset, frame, length);
+        if (descriptor[2] & EXTENSION_DESCRIPTOR) frameLength = GatherExtension(buffer + offset, frame, sizeof(frame));
+        else if (!WlanBus::Read(buffer + offset, frame, length)) frameLength = 0;
 
         Types::U32 ethernetLength = 0;
 
-        if (encap == ENCAP_ETHERNET && length <= NetStack::MAX_FRAME_BYTES)
+        if (encap == ENCAP_ETHERNET && frameLength <= NetStack::MAX_FRAME_BYTES)
         {
-            std::memcpy(ethernet, frame, length);
-            ethernetLength = length;
+            std::memcpy(ethernet, frame, frameLength);
+            ethernetLength = frameLength;
         }
 
-        if (encap == ENCAP_NATIVE_WIFI || encap == ENCAP_RAW) ethernetLength = ToEthernet(frame, length, ethernet);
+        if (encap == ENCAP_NATIVE_WIFI || encap == ENCAP_RAW) ethernetLength = ToEthernet(frame, frameLength, ethernet);
 
         if (gRuntime.trace)
         {
@@ -455,7 +545,7 @@ namespace
         {
             Types::U32 descriptor[TCL_ENTRY_DWORDS] = {};
 
-            Memory::ReadBlock(ring.base + Types::U64(tail) * 4, descriptor, sizeof(descriptor));
+            WlanBus::Read(ring.base + Types::U64(tail) * 4, descriptor, sizeof(descriptor));
             tail = (tail + TCL_ENTRY_DWORDS) % ring.dwords;
             Forward(descriptor + TCL_HEADER_DWORDS);
             CompleteTransmit(descriptor + TCL_HEADER_DWORDS);
@@ -508,7 +598,7 @@ namespace
         {
             Types::U32 command[2] = {};
 
-            Memory::ReadBlock(ring.base + Types::U64(tail) * 4, command, sizeof(command));
+            WlanBus::Read(ring.base + Types::U64(tail) * 4, command, sizeof(command));
             tail = (tail + ring.entryDwords) % ring.dwords;
             ++gState.stats.reoCommands;
 
@@ -530,7 +620,7 @@ namespace
 
         if (gState.refillTail == head) return false;
 
-        Memory::ReadBlock(refill.base + Types::U64(gState.refillTail) * 4, entry, REFILL_ENTRY_DWORDS * 4);
+        WlanBus::Read(refill.base + Types::U64(gState.refillTail) * 4, entry, REFILL_ENTRY_DWORDS * 4);
         gState.refillTail = (gState.refillTail + refill.entryDwords) % refill.dwords;
         Publish(refill.tailAddress, gState.refillTail);
         return true;
@@ -578,7 +668,7 @@ namespace
         packet[MPDU_START_PEER_ID] = static_cast<Types::U8>(peer->peerId);
         packet[MPDU_START_PEER_ID + 1] = static_cast<Types::U8>(peer->peerId >> 8);
         std::memcpy(packet + RX_TLV_BYTES, frame, length);
-        Memory::WriteBlock(buffer, packet, RX_TLV_BYTES + length);
+        WlanBus::Write(buffer, packet, RX_TLV_BYTES + length);
 
         Types::U32 descriptor[REO_ENTRY_DWORDS] = {};
         descriptor[0] = refill[0];
@@ -681,9 +771,19 @@ void WlanDp::PeerUnmapped(Types::U32 peerId)
     }
 }
 
-void WlanDp::Service()
+bool WlanDp::IsTransmitDoorbell(Types::U32 address)
+{
+    return address >= TCL_DATA_R2 && address < TCL_DATA_R2 + TCL_DATA_RINGS * R2_STRIDE && (address - TCL_DATA_R2) % R2_STRIDE == R2_HEAD;
+}
+
+void WlanDp::Transmit()
 {
     for (Types::U32 index = 0; index < TCL_DATA_RINGS; ++index) ServiceTransmit(index);
+}
+
+void WlanDp::Service()
+{
+    WlanDp::Transmit();
 
     ServiceReoCommands();
     ServiceReceive();

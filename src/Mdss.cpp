@@ -40,6 +40,10 @@ static Types::U32 ppRegs[Mdss::MDP_PP_COUNT][Mdss::MDP_PP_WORDS];
 static Types::U32 vbifRegs[Mdss::VBIF_WORDS];
 static Types::U32 dsiRegs[Mdss::DSI_COUNT][Mdss::DSI_WORDS];
 static Types::U32 dsiPhyRegs[Mdss::DSI_COUNT][Mdss::DSI_PHY_WORDS];
+static Types::U32 dsiPhyClockLogs = 0;
+static Types::U32 dsiCommandLogs = 0;
+static bool dsiScheduledDma[Mdss::DSI_COUNT] = {};
+static void DsiCommands(Types::U32 port);
 static Types::U32 rscRegs[Mdss::RSC_WORDS];
 
 struct StageField
@@ -726,13 +730,16 @@ static void IntfWrite(Types::U32 intfIndex, Types::U64 offset, Types::U32 word)
 
 static Types::U64 PanelScanPeriodNanos()
 {
-    if ((panel.registers[0][Mdss::PANEL_REFRESH_REGISTER][0] & Mdss::PANEL_REFRESH_NORMAL) != 0u) return Mdss::VSYNC_PERIOD_NANOS;
+    if ((panel.registers[0][Mdss::PANEL_REFRESH_REGISTER][0] & Mdss::PANEL_REFRESH_MASK) == Mdss::PANEL_REFRESH_NORMAL)
+        return Mdss::VSYNC_PERIOD_NANOS;
 
     return Mdss::HIGH_SPEED_VSYNC_PERIOD_NANOS;
 }
 
 static Types::U64 FramePeriodNanos()
 {
+    if (!Mdss::PANEL_TE_SKIP_SUPPORTED) return PanelScanPeriodNanos();
+
     const Types::U8 control = panel.registers[0][Mdss::PANEL_TE_REGISTER][Mdss::PANEL_TE_SKIP_INDEX];
     const Types::U64 frames = (control & Mdss::PANEL_TE_ENABLE) != 0u ? ((control >> 1) & Mdss::PANEL_TE_SKIP_MASK) + 1u : 1u;
 
@@ -1068,6 +1075,12 @@ static void CtlWrite(Types::U32 ctlIndex, Types::U64 offset, Types::U32 word)
                  dsi[Mdss::DSI_COMMAND_MODE_MDP_STREAM0_TOTAL / 4u], dsi[Mdss::DSI_COMMAND_MODE_MDP_STREAM0_CTRL / 4u], dsi[Mdss::DSI_CTRL / 4u],
                  dsi[Mdss::DSI_COMMAND_MODE_MDP_CTRL / 4u], dsi[Mdss::DSI_COMMAND_MODE_MDP_CTRL2 / 4u], dsi[Mdss::DSI_COMPRESSION_MODE_CTRL / 4u],
                  dsi[Mdss::DSI_COMPRESSION_MODE_CTRL2 / 4u], static_cast<unsigned long long>(Mdss::LinkTransferNanos() / 1000ull));
+    }
+    if (CtlDrivesPrimary(ctlIndex) && dsiScheduledDma[0])
+    {
+        dsiScheduledDma[0] = false;
+        DsiCommands(0);
+        dsiRegs[0][Mdss::DSI_INT_CTRL / 4u] |= Mdss::DSI_INT_DMA_DONE_STATUS;
     }
     transferSequences[ctlIndex] = CtlDrivesPrimary(ctlIndex) ? LatchCommit(ctlIndex) : 0u;
     transferCommits[ctlIndex] = CtlDrivesPrimary(ctlIndex) ? commitCount : 0u;
@@ -1417,6 +1430,12 @@ static void DsiPanelRead(Types::U32 port, Types::U8 command, Types::U8 channel)
             Types::U32(response[index]) << (24u - (position & 3u) * 8u);
     }
     dsiRegs[port][Mdss::DSI_READBACK_CTRL / 4u] = length << 16;
+    if (dsiCommandLogs < Mdss::DSI_COMMAND_LOG_LIMIT)
+    {
+        ++dsiCommandLogs;
+        LOG_INFO(Log::Category::Device, "dsi: port %u panel read 0x%02x, %u byte(s), first 0x%02x", port, command, count,
+                 offset < 256u ? panel.registers[port][command][offset] : 0u);
+    }
     LOG_DEBUG(Log::Category::Device, "dsi: port %u read command 0x%02x offset %u length %u", port, command, offset, count);
 }
 
@@ -1474,14 +1493,31 @@ static void DsiCommands(Types::U32 port)
     const auto length = dsiRegs[port][0x4cu / 4u];
     if (length > sizeof(dma)) return;
     const Types::U8* bytes = panel.fifo[port];
-    if (!(dsiRegs[port][0x15cu / 4u] & (1u << 2)))
+    const bool fromFifo = (dsiRegs[port][0x15cu / 4u] & (1u << 2)) != 0u;
+    if (!fromFifo)
     {
         Smmu::Mapping mapping;
         Types::GuestPhys physical;
-        if (Mdss::FetchScanout(dsiRegs[port][0x48u / 4u], dma, length, nullptr, mapping, physical)) return;
+        const Types::U32 missing = Mdss::FetchScanout(dsiRegs[port][0x48u / 4u], dma, length, nullptr, mapping, physical);
+        if (missing)
+        {
+            if (dsiCommandLogs < Mdss::DSI_COMMAND_LOG_LIMIT)
+            {
+                ++dsiCommandLogs;
+                LOG_WARN(Log::Category::Device, "dsi: port %u command dma at 0x%08x (%u bytes) not reachable through the smmu, dropped", port,
+                         dsiRegs[port][0x48u / 4u], length);
+            }
+            return;
+        }
         bytes = dma;
     }
     else if (length > panel.fifoLength[port]) return;
+    if (dsiCommandLogs < Mdss::DSI_COMMAND_LOG_LIMIT && length >= 4u)
+    {
+        ++dsiCommandLogs;
+        LOG_INFO(Log::Category::Device, "dsi: port %u %s command %u bytes, first packet %02x %02x %02x %02x", port, fromFifo ? "fifo" : "dma",
+                 length, bytes[0], bytes[1], bytes[2], bytes[3]);
+    }
     for (Types::U32 at = 0; at + 4u <= length; )
     {
         const auto* packet = bytes + at;
@@ -1557,8 +1593,20 @@ static void DsiWrite(void* context, Types::U64 offset, Types::U64 value, Types::
          offset == Mdss::DSI_COMPRESSION_MODE_CTRL || offset == Mdss::DSI_COMPRESSION_MODE_CTRL2))
         dsiStreamChanged = true;
 
+    if (offset == Mdss::DSI_DMA_CMD_LENGTH &&
+        (dsiRegs[port][Mdss::DSI_TRIG_CTRL / 4u] & Mdss::DSI_TRIG_DMA_SELECT_MASK) == Mdss::DSI_TRIG_DMA_WINDOW)
+    {
+        dsiScheduledDma[port] = true;
+        if (dsiCommandLogs < Mdss::DSI_COMMAND_LOG_LIMIT)
+        {
+            ++dsiCommandLogs;
+            LOG_INFO(Log::Category::Device, "dsi: port %u command dma of %u bytes scheduled into the next frame transfer", port, word);
+        }
+    }
+
     if (offset == Mdss::DSI_CMD_MODE_DMA_SW_TRIGGER)
     {
+        dsiScheduledDma[port] = false;
         if (word & 1u) DsiCommands(port);
         dsiRegs[port][Mdss::DSI_INT_CTRL / 4ull] |= Mdss::DSI_INT_DMA_DONE_STATUS;
         UpdateInterrupt();
@@ -1603,6 +1651,12 @@ static void DsiPhyWrite(void* context, Types::U64 offset, Types::U64 value, Type
     {
         dsiPhyRegs[port][Mdss::DSI_PHY_LANE_ULPS_STATUS / 4u] |= lanes;
         dsiPhyRegs[port][Mdss::DSI_PHY_LANE_STOP_STATUS / 4u] |= lanes;
+    }
+    if ((offset == Mdss::DSI_PHY_CLK_CFG0 || offset == Mdss::DSI_PHY_CLK_CFG1) && dsiPhyClockLogs < Mdss::DSI_PHY_CLK_LOG_LIMIT)
+    {
+        ++dsiPhyClockLogs;
+        LOG_INFO(Log::Category::Device, "dsi-phy%u: clk_cfg%u = 0x%08x (was 0x%08x)", port, offset == Mdss::DSI_PHY_CLK_CFG0 ? 0u : 1u,
+                 static_cast<Types::U32>(value), dsiPhyRegs[port][index]);
     }
     dsiPhyRegs[port][index] = static_cast<Types::U32>(value);
 }
@@ -1687,15 +1741,20 @@ static void ResetState()
     std::memset(&panel, 0, sizeof(panel));
     for (Types::U32 port = 0; port < Mdss::DSI_COUNT; ++port)
     {
-        panel.registers[port][0xDA][0] = 0x80;
-        panel.registers[port][0xDC][0] = 0x05;
+        panel.registers[port][Mdss::PANEL_ID_REGISTER[0]][0] = Mdss::PANEL_ID_DA;
+        panel.registers[port][Mdss::PANEL_ID_REGISTER[1]][0] = Mdss::PANEL_ID_DB;
+        panel.registers[port][Mdss::PANEL_ID_REGISTER[2]][0] = Mdss::PANEL_ID_DC;
         panel.registers[port][0x0A][0] = 0x88;
         panel.registers[port][0x0F][0] = 0x80;
         panel.registers[port][Mdss::PANEL_REFRESH_REGISTER][0] = Mdss::PANEL_REFRESH_NORMAL;
         panel.returnBytes[port] = 1;
         dsiPhyRegs[port][Mdss::DSI_PHY_LANE_ULPS_STATUS / 4u] = Mdss::DSI_PHY_LANE_MASK;
         dsiPhyRegs[port][Mdss::DSI_PHY_LANE_STOP_STATUS / 4u] = Mdss::DSI_PHY_LANE_MASK;
+        dsiPhyRegs[port][Mdss::DSI_PHY_CLK_CFG0 / 4u] = Mdss::DSI_PHY_CLK_CFG0_RESET;
     }
+    dsiPhyClockLogs = 0;
+    dsiCommandLogs = 0;
+    for (Types::U32 port = 0; port < Mdss::DSI_COUNT; ++port) dsiScheduledDma[port] = false;
 
     std::memset(&panelReport, 0, sizeof(panelReport));
     commitNanos = 0;
@@ -1993,6 +2052,18 @@ std::string Mdss::PipeRegisterReport(Types::U32 pipe)
     }
 
     return text;
+}
+
+bool Mdss::PanelOn()
+{
+    static constexpr Types::U8 SLEEP_OUT_AND_ON = 0x14;
+
+    for (Types::U32 port = 0; port < Mdss::DSI_COUNT; ++port)
+    {
+        if ((panel.registers[port][0x0A][0] & SLEEP_OUT_AND_ON) == SLEEP_OUT_AND_ON) return true;
+    }
+
+    return false;
 }
 
 std::string Mdss::PanelPowerReport()

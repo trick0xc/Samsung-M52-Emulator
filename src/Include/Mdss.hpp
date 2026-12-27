@@ -14,14 +14,30 @@ namespace Mdss
 {
     static constexpr Types::U32 REGION_COUNT = 8u;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 (dtb): qcom,smmu_sde_unsec_cb iommus = <apps_smmu 0x900 0x402>, sde_sec_cb <0x901 0> <0xd01 0>. Com o SID do
+    // SM8550 a tradução não acha o mapeamento e o DsiCommands descarta calado os comandos DMA (a leitura do id do painel
+    // voltava sem dado e o driver Samsung dava pânico em dsi_panel_tx_cmd_set).
+    static constexpr Types::U32 UNSECURE_STREAM_ID = 0x900u;
+    static constexpr Types::U32 SECURE_STREAM_ID = 0x901u;
+#else
     static constexpr Types::U32 UNSECURE_STREAM_ID = 0x1C00u;
     static constexpr Types::U32 SECURE_STREAM_ID = 0x1C01u;
+#endif
     static constexpr Types::U8 UNREACHABLE_FILL = 0x20u;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // Painel SW83109 (BF067XMM) do M52, pela dtb de M526BXXS7CYD2: 1080x2400, modo comando com DSC.
+    static constexpr Types::U32 CONSOLE_WIDTH = 1080u;
+    static constexpr Types::U32 CONSOLE_HEIGHT = 2400u;
+    static constexpr Types::U32 PANEL_WIDTH = 1080u;
+    static constexpr Types::U32 PANEL_HEIGHT = 2400u;
+#else
     static constexpr Types::U32 CONSOLE_WIDTH = 1080u;
     static constexpr Types::U32 CONSOLE_HEIGHT = 2340u;
     static constexpr Types::U32 PANEL_WIDTH = 1080u;
     static constexpr Types::U32 PANEL_HEIGHT = 1920u;
+#endif
     static constexpr Types::U32 REFRESH_HZ = 60u;
     static constexpr Types::U64 VSYNC_PERIOD_NANOS = 1000000000ull / REFRESH_HZ;
     static constexpr Types::U32 HIGH_SPEED_REFRESH_HZ = 120u;
@@ -29,10 +45,32 @@ namespace Mdss
     static constexpr const char* DSI_TRACE_ENV = "DM2Q_DSI_TRACE";
     static constexpr const char* TIMING_TRACE_ENV = "DM2Q_MDSS_TRACE";
     static constexpr Types::U32 DSI_TRACE_BYTES = 24u;
+#if defined(DM2Q_SOC_YUPIK)
+    // SW83109: os comandos fhd120 e fhd60 da dtb só diferem no 0x57 (03 = 120 Hz, 01 = 60 Hz) e num byte do 0xFC;
+    // o TE é o 0x35 padrão, sem registrador de pulo de quadro; o TE chega na GPIO 80 (qcom,platform-te-gpio).
+    static constexpr Types::U8 PANEL_REFRESH_REGISTER = 0x57u;
+    static constexpr Types::U8 PANEL_REFRESH_MASK = 0x03u;
+    static constexpr Types::U8 PANEL_REFRESH_NORMAL = 0x01u;
+    static constexpr bool PANEL_TE_SKIP_SUPPORTED = false;
+    static constexpr Types::U32 PANEL_TE_GPIO = 80u;
+    // Ids do fabricante do lcd_id que o bootloader do M52 passa (0x010005); o SW83109 os lê nos registradores 0xAD/0xAE/0xAF
+    // (samsung,manufacture_id0/1/2_rx_cmds da dtb), não nos DA/DB/DC do S6E3FAC.
+    static constexpr Types::U8 PANEL_ID_REGISTER[3] = { 0xADu, 0xAEu, 0xAFu };
+    static constexpr Types::U8 PANEL_ID_DA = 0x01u;
+    static constexpr Types::U8 PANEL_ID_DB = 0x00u;
+    static constexpr Types::U8 PANEL_ID_DC = 0x05u;
+#else
     static constexpr Types::U8 PANEL_REFRESH_REGISTER = 0x60u;
+    static constexpr Types::U8 PANEL_REFRESH_MASK = 0x08u;
     static constexpr Types::U8 PANEL_REFRESH_NORMAL = 0x08u;
-    static constexpr Types::U8 PANEL_TE_REGISTER = 0xB9u;
+    static constexpr bool PANEL_TE_SKIP_SUPPORTED = true;
     static constexpr Types::U32 PANEL_TE_GPIO = 86u;
+    static constexpr Types::U8 PANEL_ID_REGISTER[3] = { 0xDAu, 0xDBu, 0xDCu };
+    static constexpr Types::U8 PANEL_ID_DA = 0x80u;
+    static constexpr Types::U8 PANEL_ID_DB = 0x00u;
+    static constexpr Types::U8 PANEL_ID_DC = 0x05u;
+#endif
+    static constexpr Types::U8 PANEL_TE_REGISTER = 0xB9u;
     static constexpr Types::U32 PANEL_TE_SKIP_INDEX = 2u;
     static constexpr Types::U8 PANEL_TE_ENABLE = 0x01u;
     static constexpr Types::U8 PANEL_TE_SKIP_MASK = 0x7Fu;
@@ -43,8 +81,16 @@ namespace Mdss
     static constexpr Types::U32 MIN_DIMENSION = 8u;
     static constexpr Types::U32 MAX_DIMENSION = 8192u;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // SDE 7.2 do Yupik: o _sde_hardware_pre_caps do kernel do M52 só aceita (hw_rev >> 16) em 0x1007, 0x3000,
+    // 0x4000/1, 0x5000-4, 0x6000-9, 0x7000 e 0x7002 (desmontagem); 0x9000 (SM8550) dá "unsupported chipset id".
+    // UBWC 3.0 pela dtb (qcom,sde-ubwc-version = 0x300); [INF] registrador no mesmo formato do 4.0 do SM8550.
+    static constexpr Types::U32 SDE_HW_VERSION = 0x70020000u;
+    static constexpr Types::U32 UBWC_DEC_HW_VERSION = 0x30000000u;
+#else
     static constexpr Types::U32 SDE_HW_VERSION = 0x90000000u;
     static constexpr Types::U32 UBWC_DEC_HW_VERSION = 0x40000000u;
+#endif
 
     static constexpr Types::U64 MDSS_HW_VERSION = 0x0000ull;
     static constexpr Types::U64 MDSS_HW_INTR_STATUS = 0x0010ull;
@@ -69,7 +115,11 @@ namespace Mdss
     static constexpr Types::U64 MDP_INTF_INTR_CLEAR = 0x01C8ull;
     static constexpr Types::U64 MDP_PERIPH_TOP0 = 0x0380ull;
     static constexpr Types::U64 MDP_TOP_WINDOW = 0x1000ull;
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr Types::U32 MDP_TOP_WORDS = 0x494u / 4u; // qcom,sde-len do M52
+#else
     static constexpr Types::U32 MDP_TOP_WORDS = 0x488u / 4u;
+#endif
 
     static constexpr Types::U64 MDP_CTL0_OFFSET = 0x15000ull;
     static constexpr Types::U64 MDP_CTL_STRIDE = 0x1000ull;
@@ -237,11 +287,22 @@ namespace Mdss
     static constexpr Types::U64 DSI_COMMAND_MODE_MDP_STREAM0_TOTAL = 0x005Cull;
     static constexpr Types::U32 DSI_CTRL_LANE_SHIFT = 4u;
     static constexpr Types::U32 DSI_CTRL_LANE_MASK = 0xFu;
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr Types::U64 DSI_LANE_BIT_RATE_HZ = 1108000000ull; // qcom,mdss-dsi-panel-clockrate do SW83109
+#else
     static constexpr Types::U64 DSI_LANE_BIT_RATE_HZ = 951080000ull;
+#endif
     static constexpr Types::U32 DSI_PIXEL_CLOCK_BYTES = 3u;
     static constexpr Types::U32 DSI_LONG_PACKET_OVERHEAD_BYTES = 6u;
     static constexpr Types::U64 DSI_ACK_ERR_STATUS = 0x0068ull;
     static constexpr Types::U64 DSI_CMD_MODE_DMA_SW_TRIGGER = 0x0090ull;
+    // DSI_TRIG_CTRL [3:0] escolhe o disparo do DMA de comandos. O dsi_ctrl_hw_22_configure_cmddma_window do kernel do M52
+    // grava 0xC (janela do quadro, linha em 0x100/0x104): sem escrita em 0x90, o hardware dispara o DMA na transferência
+    // do próximo quadro. Assim chega, por exemplo, o 0x29 (display on) que o driver Samsung manda depois do 1º quadro.
+    static constexpr Types::U64 DSI_DMA_CMD_LENGTH = 0x004Cull;
+    static constexpr Types::U64 DSI_TRIG_CTRL = 0x0084ull;
+    static constexpr Types::U32 DSI_TRIG_DMA_SELECT_MASK = 0xFu;
+    static constexpr Types::U32 DSI_TRIG_DMA_WINDOW = 0xCu;
     static constexpr Types::U64 DSI_MISR_CMD_CTRL = 0x00A0ull;
     static constexpr Types::U64 DSI_MISR_VIDEO_CTRL = 0x00A4ull;
     static constexpr Types::U64 DSI_LANE_STATUS = 0x00A8ull;
@@ -268,6 +329,23 @@ namespace Mdss
     static constexpr Types::U64 DSI_PHY_PLL_COMMON_STATUS_ONE = 0x06B0ull;
     static constexpr Types::U64 DSI_PHY_PLL_COMMON_STATUS_TWO = 0x06B4ull;
     static constexpr Types::U32 DSI_PHY_READY = 1u << 0;
+    // PHY_CMN_CLK_CFG0/CFG1: divisores do bit clock ([3:0]) e do pixel clock ([7:4]) e o mux do pixel clock. O driver
+    // da PLL de 5 nm do M52 lê o divisor do pixel em +0x10 [7:4] (pixel_clk_get_div) e só o restaura de um valor
+    // guardado (vco_5nm_prepare/unprepare), contando com o estado que o bootloader deixa ao acender o logo.
+    static constexpr Types::U64 DSI_PHY_CLK_CFG0 = 0x0010ull;
+    static constexpr Types::U64 DSI_PHY_CLK_CFG1 = 0x0014ull;
+    static constexpr Types::U32 DSI_PHY_CLK_LOG_LIMIT = 16u;
+    static constexpr Types::U32 DSI_COMMAND_LOG_LIMIT = 48u;
+#if defined(DM2Q_SOC_YUPIK)
+    // [INF] Valor inicial do CLK_CFG0, no lugar do estado do bootloader (que não dá para ler no aparelho): divisor 3 do
+    // pixel clock. Com 0 (sem divisor) o pixel clock herda os 1108 MHz da PLL ao ajustar o byte clock, passa do Fmax do
+    // disp_cc_mdss_pclk0_clk_src (625 MHz, lido do disp_cc_yupik_desc) e o kernel recusa a troca com -EBUSY.
+    // Conferido na R8: o kernel mantém esse divisor 3 depois de ajustar a taxa do pixel (só grava 0x30 -> 0x31, o divisor
+    // do bit clock em [3:0]), então é o mesmo valor que o próprio driver escolhe para 1080x2400 @120.
+    static constexpr Types::U32 DSI_PHY_CLK_CFG0_RESET = 0x30u;
+#else
+    static constexpr Types::U32 DSI_PHY_CLK_CFG0_RESET = 0x00u;
+#endif
 
     static constexpr Types::U32 RSC_WORDS = 0x4000u / 4u;
     static constexpr Types::U64 RSC_WRAPPER_CTRL = 0x0000ull;
@@ -382,6 +460,8 @@ namespace Mdss
     Types::U64 LinkTransferNanos();
     Types::U64 LastCommitNanos();
     std::string PanelPowerReport();
+    // Whether a panel is out of sleep and showing.
+    bool PanelOn();
     std::string PipeRegisterReport(Types::U32 pipe);
     float PanelLuminance();
     Types::U64 QueuedSequence();
@@ -394,14 +474,18 @@ namespace Mdss
     bool DisplayComposition(Composition& composition);
     Types::Status ReadDisplay(const Composition& composition, Types::U8* rgba, Types::U64 capacity, Scanout::Report& report);
 
-    // The selected S6E3FAC panel retains pixels outside a DCS update region.
-    static constexpr Types::U32 DCS_PANEL_WIDTH = 1080u;
-    static constexpr Types::U32 DCS_PANEL_HEIGHT = 2340u;
+    // The selected panel (S6E3FAC on the S23, SW83109 on the M52) retains pixels outside a DCS update region.
+    static constexpr Types::U32 DCS_PANEL_WIDTH = CONSOLE_WIDTH;
+    static constexpr Types::U32 DCS_PANEL_HEIGHT = CONSOLE_HEIGHT;
     static constexpr Types::U32 DCS_PANEL_BYTES = DCS_PANEL_WIDTH * DCS_PANEL_HEIGHT * 4u;
     static constexpr Types::U32 PANEL_SAMPLE_STRIDE_BYTES = 4u * 997u;
     static constexpr Types::U8 PANEL_POWER_LIT = 0x14u;
     static constexpr Types::U8 PANEL_HLPM_LEVEL_MASK = 0x07u;
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr Types::U32 PANEL_BRIGHTNESS_MAX = 0xFFFu; // o on-command do SW83109 liga com 51 0f ff
+#else
     static constexpr Types::U32 PANEL_BRIGHTNESS_MAX = 0x7FFu;
+#endif
     static constexpr Types::U32 PANEL_PEAK_NITS = 1000u;
     static constexpr Types::U32 PANEL_REFERENCE_NITS = 200u;
     static constexpr Types::U32 PANEL_HLPM_NITS = 30u;

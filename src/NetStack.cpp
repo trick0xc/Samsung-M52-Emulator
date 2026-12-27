@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -55,6 +56,8 @@ namespace
     constexpr int UDP_IDLE_SECONDS = 120;
     constexpr int PING_IDLE_SECONDS = 30;
     constexpr Types::U32 MAX_QUEUED_FRAMES = 8192;
+    // An exchange is over for the idle guest when neither side sent anything for this long.
+    constexpr Types::U64 EXCHANGE_NANOS = 3000000000ull;
     constexpr Types::U16 DHCP_SERVER_PORT = 67;
     constexpr Types::U16 DHCP_CLIENT_PORT = 68;
     constexpr Types::U16 DNS_PORT = 53;
@@ -165,6 +168,14 @@ namespace
     Runtime* gRuntime = nullptr;
     std::thread* gWorker = nullptr;
     std::atomic<bool> gRunning{false};
+    std::condition_variable gFrameArrived;
+    std::atomic<Types::U32> gWaitingFrames{0};
+    std::atomic<Types::U64> gLastTraffic{0};
+
+    Types::U64 HostNanos()
+    {
+        return static_cast<Types::U64>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+    }
 
     Types::U16 Read16(const Types::U8* bytes)
     {
@@ -327,7 +338,11 @@ namespace
             runtime.stats.bytesToGuest += frame.size();
             ++runtime.stats.framesToGuest;
             runtime.toGuest.push_back(std::move(frame));
+            gWaitingFrames.store(static_cast<Types::U32>(runtime.toGuest.size()), std::memory_order_release);
         }
+
+        gLastTraffic.store(HostNanos(), std::memory_order_relaxed);
+        gFrameArrived.notify_all();
 
         if (runtime.notify) runtime.notify(runtime.notifyContext);
     }
@@ -1251,9 +1266,13 @@ namespace
 
             for (const auto& frame : inbound) HandleFrame(frame, now);
 
-            for (auto& flow : runtime.tcpFlows)
+            // Nothing gets lost on this link: with frames still queued the guest is only slower than the timer.
+            if (gWaitingFrames.load(std::memory_order_acquire) == 0)
             {
-                if (!flow->dead) Retransmit(*flow, now);
+                for (auto& flow : runtime.tcpFlows)
+                {
+                    if (!flow->dead) Retransmit(*flow, now);
+                }
             }
 
             Reap(now);
@@ -1302,6 +1321,7 @@ void NetStack::Stop()
     HostNet::CloseWake(gRuntime->wakeRead, gRuntime->wakeWrite);
     delete gRuntime;
     gRuntime = nullptr;
+    gWaitingFrames.store(0);
 }
 
 bool NetStack::Running()
@@ -1328,6 +1348,7 @@ void NetStack::SendFromGuest(const Types::U8* frame, Types::U32 length)
         gRuntime->fromGuest.emplace_back(frame, frame + length);
     }
 
+    gLastTraffic.store(HostNanos(), std::memory_order_relaxed);
     Wake();
 }
 
@@ -1342,23 +1363,31 @@ Types::U32 NetStack::ReceiveForGuest(Types::U8* frame, Types::U32 capacity)
     std::vector<Types::U8>& next = gRuntime->toGuest.front();
     const Types::U32 length = static_cast<Types::U32>(next.size());
 
-    if (length > capacity)
-    {
-        gRuntime->toGuest.pop_front();
-        return 0;
-    }
+    if (length <= capacity) std::memcpy(frame, next.data(), length);
 
-    std::memcpy(frame, next.data(), length);
     gRuntime->toGuest.pop_front();
-    return length;
+    gWaitingFrames.store(static_cast<Types::U32>(gRuntime->toGuest.size()), std::memory_order_release);
+    return length <= capacity ? length : 0;
 }
 
 bool NetStack::Pending()
 {
-    if (!Running()) return false;
+    return gWaitingFrames.load(std::memory_order_acquire) != 0;
+}
 
-    std::lock_guard<std::mutex> lock(gRuntime->queueMutex);
-    return !gRuntime->toGuest.empty();
+Types::U64 NetStack::AwaitFrame(Types::U64 nanos)
+{
+    if (!Running() || Pending()) return 0;
+
+    const Types::U64 started = HostNanos();
+
+    if (started - gLastTraffic.load(std::memory_order_relaxed) > EXCHANGE_NANOS) return 0;
+
+    std::unique_lock<std::mutex> lock(gRuntime->queueMutex);
+    gFrameArrived.wait_for(lock, std::chrono::nanoseconds(nanos), [] { return NetStack::Pending(); });
+
+    const Types::U64 waited = HostNanos() - started;
+    return waited != 0 ? waited : 1;
 }
 
 NetStack::Stats NetStack::Snapshot()

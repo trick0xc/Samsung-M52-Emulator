@@ -1,5 +1,6 @@
 #include "Glink.hpp"
 
+#include "Apr.hpp"
 #include "Clock.hpp"
 #include "Fastrpc.hpp"
 #include "Gpr.hpp"
@@ -7,6 +8,7 @@
 #include "Memory.hpp"
 #include "Peripherals.hpp"
 #include "Smem.hpp"
+#include "Timer.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -17,10 +19,15 @@ static constexpr Types::U32 SERVREG_NAME_LIMIT = 64u;
 static constexpr Types::U32 QMI_MESSAGE_LIMIT = Ssc::MAX_MESSAGE_BYTES;
 static constexpr Types::U32 QRTR_CONTROL_BYTES = 20u;
 static constexpr Types::U32 SERVREG_DOMAIN_COUNT = 4u;
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U32 SERVICE_COUNT = 5u;
+#else
 static constexpr Types::U32 SERVICE_COUNT = 4u;
+#endif
 static constexpr const char* QRTR_CHANNEL_NAME = "IPCRTR";
 static constexpr const char* FASTRPC_CHANNEL_NAME = "fastrpcglink-apps-dsp";
 static constexpr const char* GPR_CHANNEL_NAME = "adsp_apps";
+static constexpr const char* APR_CHANNEL_NAME = "apr_audio_svc";
 
 struct ChannelState
 {
@@ -111,12 +118,18 @@ static const char* const ADSP_CHANNELS[] =
 {
     "adsp_apps",
     "IPCRTR",
-    "fastrpcglink-apps-dsp"
+    "fastrpcglink-apps-dsp",
+#if defined(DM2Q_SOC_YUPIK)
+    "apr_audio_svc"
+#endif
 };
 
 static const char* const CDSP_CHANNELS[] =
 {
-    "cdsprmglink-apps-dsp"
+    "cdsprmglink-apps-dsp",
+#if defined(DM2Q_SOC_YUPIK)
+    "fastrpcglink-apps-dsp"
+#endif
 };
 
 static const char* const SPSS_CHANNELS[] =
@@ -129,6 +142,11 @@ static const char* const SPSS_CHANNELS[] =
     "sec_nvm_sp_keymaster"
 };
 
+static const char* const WPSS_CHANNELS[] =
+{
+    "IPCRTR"
+};
+
 static const ServiceRecord SERVICES[SERVICE_COUNT] =
 {
     { Glink::SERVREG_LOCATOR_SERVICE, Glink::SERVREG_INSTANCE, 1u },
@@ -137,7 +155,11 @@ static const ServiceRecord SERVICES[SERVICE_COUNT] =
     // adspr/adsps/adspua.jsn. Serve that notifier as well as our locator's
     // instance 1, regardless of which locator wins discovery at boot.
     { Glink::SERVREG_NOTIFIER_SERVICE, (74u << 8) | 1u, 3u },
-    { Ssc::SERVICE_ID, (Ssc::SERVICE_INSTANCE << 8) | Ssc::SERVICE_VERSION, Ssc::SERVICE_PORT }
+    { Ssc::SERVICE_ID, (Ssc::SERVICE_INSTANCE << 8) | Ssc::SERVICE_VERSION, Ssc::SERVICE_PORT },
+#if defined(DM2Q_SOC_YUPIK)
+    // The SLIMbus manager: slimbus-ngd.ko looks up service 0x301, version 1, instance 0.
+    { Glink::SLIMBUS_SERVICE, 1u, Glink::SLIMBUS_PORT }
+#endif
 };
 
 static const DomainRecord DOMAINS[SERVREG_DOMAIN_COUNT] =
@@ -164,6 +186,9 @@ static Types::U32 gprLostReplies = 0;
 static Glink::SpssReceiver spssReceiver = nullptr;
 static Glink::SpssService spssService = nullptr;
 static void* spssContext = nullptr;
+static Glink::WpssReceiver wpssReceiver = nullptr;
+static Glink::WpssOpened wpssOpened = nullptr;
+static void* wpssContext = nullptr;
 
 static Types::U16 Load16(const Types::U8* bytes)
 {
@@ -432,6 +457,17 @@ static Types::U32 ChannelIndexById(const EdgeState& state, Types::U16 id)
     return Glink::MAX_CHANNELS;
 }
 
+// A frame from the peer names the channel by the peer's own id (its lcid), never by ours.
+static Types::U32 ChannelIndexByPeerId(const EdgeState& state, Types::U16 peerId)
+{
+    for (Types::U32 index = 0; index < state.channelCount; ++index)
+    {
+        if (state.channels[index].remoteId != 0 && state.channels[index].localId == peerId) return index;
+    }
+
+    return Glink::MAX_CHANNELS;
+}
+
 static void ClearIntents(EdgeState& state)
 {
     for (Types::U32 index = 0; index < Glink::PEER_INTENT_SLOTS; ++index)
@@ -463,6 +499,7 @@ static void ResetLocked(EdgeState& state)
     for (Types::U32 index = 0; index < state.channelCount; ++index)
     {
         if (std::strcmp(state.channels[index].name, GPR_CHANNEL_NAME) == 0) Gpr::DropPending();
+        if (std::strcmp(state.channels[index].name, APR_CHANNEL_NAME) == 0) Apr::Reset();
 
         state.channels[index].remoteId = 0;
         state.channels[index].localId = 0;
@@ -953,6 +990,14 @@ static void QmiHandleRequest(EdgeState& state, Types::U32 edgeIndex, Types::U32 
 
     ++qmiRequests;
 
+    if (localPort == Glink::SLIMBUS_PORT)
+    {
+        // Select instance, power, framer check and deferred status: each answer is only the result.
+        QmiReplySimple(state, channelIndex, sourceNode, sourcePort, localPort, txn, messageId);
+        LOG_DEBUG(Log::Category::Device, "glink: slimbus request 0x%x acknowledged", messageId);
+        return;
+    }
+
     if (messageId == Glink::SERVREG_GET_DOMAIN_LIST_REQ)
     {
         char service[SERVREG_NAME_LIMIT] = {};
@@ -1062,10 +1107,11 @@ static void QrtrHandle(EdgeState& state, Types::U32 edgeIndex, Types::U32 channe
     }
 }
 
-static void FastrpcInvoke(EdgeState& state, Types::U32 channelIndex, const Types::U8* data, Types::U32 length)
+static void FastrpcInvoke(EdgeState& state, Types::U32 edgeIndex, Types::U32 channelIndex, const Types::U8* data, Types::U32 length)
 {
     Fastrpc::Reply replies[Fastrpc::MAX_REPLIES];
-    const Types::U32 count = Fastrpc::Invoke(data, length, replies, Fastrpc::MAX_REPLIES);
+    const Fastrpc::Dsp dsp = edgeIndex == static_cast<Types::U32>(Glink::Edge::Cdsp) ? Fastrpc::Dsp::Compute : Fastrpc::Dsp::Audio;
+    const Types::U32 count = Fastrpc::Invoke(dsp, data, length, replies, Fastrpc::MAX_REPLIES);
 
     for (Types::U32 index = 0; index < count; ++index)
     {
@@ -1082,6 +1128,12 @@ static void DeliverPayload(EdgeState& state, Types::U32 edgeIndex, Types::U32 ch
         return;
     }
 
+    if (edgeIndex == static_cast<Types::U32>(Glink::Edge::Wpss))
+    {
+        if (wpssReceiver) wpssReceiver(wpssContext, data, length);
+        return;
+    }
+
     if (std::strcmp(state.channels[channelIndex].name, QRTR_CHANNEL_NAME) == 0)
     {
         QrtrHandle(state, edgeIndex, channelIndex, data, length);
@@ -1094,9 +1146,15 @@ static void DeliverPayload(EdgeState& state, Types::U32 edgeIndex, Types::U32 ch
         return;
     }
 
+    if (std::strcmp(state.channels[channelIndex].name, APR_CHANNEL_NAME) == 0)
+    {
+        Apr::Handle(data, length, Clock::GuestNanos());
+        return;
+    }
+
     if (std::strcmp(state.channels[channelIndex].name, FASTRPC_CHANNEL_NAME) == 0)
     {
-        FastrpcInvoke(state, channelIndex, data, length);
+        FastrpcInvoke(state, edgeIndex, channelIndex, data, length);
         return;
     }
 
@@ -1112,6 +1170,9 @@ static void DeliverPayload(EdgeState& state, Types::U32 edgeIndex, Types::U32 ch
 static void DrainSscLocked(EdgeState& state)
 {
     Types::U32 channelIndex = Glink::MAX_CHANNELS;
+
+    // The sensor hub lives on the ADSP; the Wi-Fi edge has an IPCRTR channel too, for another node.
+    if (state.smemHost == Smem::HOST_WPSS) return;
 
     for (Types::U32 index = 0; index < state.channelCount; ++index)
     {
@@ -1165,6 +1226,25 @@ static void DrainGprLocked(EdgeState& state)
     }
 }
 
+static void DrainAprLocked(EdgeState& state)
+{
+    Types::U8 packet[Apr::MAX_PACKET_BYTES];
+    Types::U32 length = 0;
+
+    for (Types::U32 index = 0; index < state.channelCount; ++index)
+    {
+        if (std::strcmp(state.channels[index].name, APR_CHANNEL_NAME) != 0) continue;
+        if (state.channels[index].localId == 0) return;
+
+        const Types::U64 now = Clock::GuestNanos();
+
+        while (Apr::NextDue(now, packet, sizeof(packet), length)) SendDataLocked(state, index, packet, length);
+
+        Timer::SetDeviceDeadline(Apr::NextDeadline());
+        return;
+    }
+}
+
 static void DrainSpssLocked(Types::U32 edgeIndex)
 {
     if (edgeIndex != static_cast<Types::U32>(Glink::Edge::Spss)) return;
@@ -1175,7 +1255,8 @@ static void DrainSpssLocked(Types::U32 edgeIndex)
 
 static void DispatchLocked(EdgeState& state, Types::U32 edgeIndex, const Glink::Frame& frame, const Types::U8* payload)
 {
-    const Types::U32 channelIndex = ChannelIndexById(state, frame.param1);
+    const Types::U32 channelIndex = ChannelIndexByPeerId(state, frame.param1);
+    const bool known = channelIndex < state.channelCount;
 
     if (frame.command == Glink::CMD_VERSION)
     {
@@ -1214,6 +1295,9 @@ static void DispatchLocked(EdgeState& state, Types::U32 edgeIndex, const Glink::
                      frame.param1, state.channels[index].remoteId);
             EmitLocked(state, Glink::CMD_OPEN_ACK, frame.param1, 0u, nullptr, 0);
             RefillIntentsLocked(state, index);
+
+            if (edgeIndex == static_cast<Types::U32>(Glink::Edge::Wpss) && wpssOpened) wpssOpened(wpssContext);
+
             return;
         }
 
@@ -1233,10 +1317,12 @@ static void DispatchLocked(EdgeState& state, Types::U32 edgeIndex, const Glink::
             DeliverPayload(state, edgeIndex, channelIndex, payload + Glink::CHUNK_HEADER_BYTES, chunkBytes);
         }
 
-        EmitLocked(state, Glink::CMD_RX_DONE, frame.param1, frame.param2, nullptr, 0);
-
-        if (channelIndex < state.channelCount)
+        // qcom_glink_handle_rx_done looks the id up among the channels this side opened (rcids): echoing the peer's id frees
+        // nothing, or an intent of another channel, and leaves the real one busy for ever.
+        if (known)
         {
+            EmitLocked(state, Glink::CMD_RX_DONE, state.channels[channelIndex].remoteId, frame.param2, nullptr, 0);
+
             if (state.channels[channelIndex].outstanding != 0) --state.channels[channelIndex].outstanding;
 
             RefillIntentsLocked(state, channelIndex);
@@ -1247,10 +1333,11 @@ static void DispatchLocked(EdgeState& state, Types::U32 edgeIndex, const Glink::
 
     if (frame.command == Glink::CMD_RX_INTENT_REQ)
     {
-        EmitLocked(state, Glink::CMD_RX_INTENT_REQ_ACK, frame.param1, 1u, nullptr, 0);
-
-        if (channelIndex < state.channelCount)
+        // The answer names the channel like RX_DONE does: with our id, or the sender waits out its 10 s.
+        if (known)
         {
+            EmitLocked(state, Glink::CMD_RX_INTENT_REQ_ACK, state.channels[channelIndex].remoteId, 1u, nullptr, 0);
+
             const Types::U32 size = frame.param2 != 0 ? frame.param2 : state.intentSize;
 
             if (PostIntentLocked(state, channelIndex, size)) ++state.channels[channelIndex].outstanding;
@@ -1421,6 +1508,17 @@ static void ConfigureEdge(EdgeState& state, Glink::Edge edge)
 
         for (Types::U32 index = 0; index < state.channelCount; ++index) state.channels[index].name = CDSP_CHANNELS[index];
     }
+    else if (edge == Glink::Edge::Wpss)
+    {
+        state.ipccClient = Glink::WPSS_IPCC_CLIENT;
+        state.ipccSignal = Glink::WPSS_IPCC_SIGNAL;
+        state.smemHost = Smem::HOST_WPSS;
+        state.intentDepth = Glink::WPSS_INTENT_DEPTH;
+        state.intentSize = Glink::WPSS_INTENT_SIZE;
+        state.channelCount = sizeof(WPSS_CHANNELS) / sizeof(WPSS_CHANNELS[0]);
+
+        for (Types::U32 index = 0; index < state.channelCount; ++index) state.channels[index].name = WPSS_CHANNELS[index];
+    }
     else
     {
         state.ipccClient = Glink::SPSS_IPCC_CLIENT;
@@ -1442,6 +1540,7 @@ static void ResetSinkEntry(void* context, Types::U16 host)
 {
     if (host == Smem::HOST_ADSP) Glink::Reset(Glink::Edge::Adsp);
     if (host == Smem::HOST_CDSP) Glink::Reset(Glink::Edge::Cdsp);
+    if (host == Smem::HOST_WPSS) Glink::Reset(Glink::Edge::Wpss);
 }
 
 static void DoorbellSinkEntry(void* context, Types::U32 clientId, Types::U32 signalId)
@@ -1485,6 +1584,10 @@ Types::Status Glink::Initialise()
         return sinkStatus;
     }
 
+    const Types::Status aprStatus = Apr::Initialise();
+
+    if (!Types::IsOk(aprStatus)) return aprStatus;
+
     return Gpr::Initialise();
 }
 
@@ -1498,6 +1601,7 @@ void Glink::Shutdown()
     for (Types::U32 index = 0; index < EDGE_SLOTS; ++index) ConfigureEdge(edges[index], static_cast<Glink::Edge>(index));
 
     Gpr::Shutdown();
+    Apr::Shutdown();
     initialised = false;
 }
 
@@ -1613,6 +1717,7 @@ void Glink::Poll()
 
         PollEdgeLocked(edges[index], index);
         DrainGprLocked(edges[index]);
+        DrainAprLocked(edges[index]);
         DrainSscLocked(edges[index]);
         DrainSpssLocked(index);
         FlushPendingLocked(edges[index]);
@@ -1620,6 +1725,18 @@ void Glink::Poll()
     }
 
     ServicePdrLocked();
+}
+
+void Glink::ServiceApr()
+{
+    const Types::U64 deadline = Apr::NextDeadline();
+
+    Timer::SetDeviceDeadline(deadline);
+    if (deadline > Clock::GuestNanos()) return;
+
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
+    if (initialised) DrainAprLocked(edges[static_cast<Types::U32>(Glink::Edge::Adsp)]);
 }
 
 void Glink::Service()
@@ -1633,6 +1750,7 @@ void Glink::Service()
         if (!edges[index].attached) continue;
 
         DrainGprLocked(edges[index]);
+        DrainAprLocked(edges[index]);
         DrainSscLocked(edges[index]);
         DrainSpssLocked(index);
         FlushPendingLocked(edges[index]);
@@ -1656,6 +1774,7 @@ void Glink::Doorbell(Types::U32 clientId, Types::U32 signalId)
 
         PollEdgeLocked(edges[index], index);
         DrainGprLocked(edges[index]);
+        DrainAprLocked(edges[index]);
         DrainSscLocked(edges[index]);
         DrainSpssLocked(index);
         FlushPendingLocked(edges[index]);
@@ -2052,9 +2171,8 @@ Types::U32 Glink::GprLostReplyCount()
     return gprLostReplies;
 }
 
-static_assert(Glink::SNAPSHOT_EDGE_COUNT == EDGE_SLOTS,
-    "Glink::SavedState carries one entry per edge, so adding an edge must bump the Glink snapshot module version and "
-    "this constant together");
+static_assert(Glink::SNAPSHOT_EDGE_COUNT < EDGE_SLOTS && Glink::SNAPSHOT_EDGE_COUNT == static_cast<Types::U32>(Glink::Edge::Wpss),
+              "every edge but the Wi-Fi one must be in Glink::SavedState; SaveWpssState carries that one");
 
 void Glink::SaveState(Glink::SavedState& saved)
 {
@@ -2070,11 +2188,11 @@ void Glink::SaveState(Glink::SavedState& saved)
     saved.unroutedData = unroutedData;
     saved.gprLostReplies = gprLostReplies;
     saved.initialised = initialised ? 1u : 0u;
-    saved.edgeCount = EDGE_SLOTS;
+    saved.edgeCount = Glink::SNAPSHOT_EDGE_COUNT;
     Ssc::SaveState(saved.ssc);
     Fastrpc::SaveState(saved.fastrpc);
 
-    for (Types::U32 index = 0; index < EDGE_SLOTS; ++index)
+    for (Types::U32 index = 0; index < Glink::SNAPSHOT_EDGE_COUNT; ++index)
     {
         const EdgeState& state = edges[index];
         Glink::SavedEdge& entry = saved.edges[index];
@@ -2159,12 +2277,13 @@ bool Glink::RestoreState(const Glink::SavedState& saved)
 {
     std::lock_guard<std::recursive_mutex> guard(edgeLock);
 
-    if (saved.edgeCount != EDGE_SLOTS) return false;
+    if (saved.edgeCount != Glink::SNAPSHOT_EDGE_COUNT) return false;
     if ((saved.initialised != 0) != initialised) return false;
 
-    for (Types::U32 index = 0; index < EDGE_SLOTS; ++index)
+    for (Types::U32 index = 0; index < Glink::SNAPSHOT_EDGE_COUNT; ++index)
     {
-        if (saved.edges[index].channelCount != edges[index].channelCount) return false;
+        // A snapshot from before a channel was added at the end of the list restores without it: the guest never saw it open.
+        if (saved.edges[index].channelCount > edges[index].channelCount) return false;
         if (saved.edges[index].smemHost != edges[index].smemHost) return false;
     }
 
@@ -2181,11 +2300,13 @@ bool Glink::RestoreState(const Glink::SavedState& saved)
     if (!Ssc::RestoreState(saved.ssc)) return false;
     if (!Fastrpc::RestoreState(saved.fastrpc)) return false;
 
-    for (Types::U32 index = 0; index < EDGE_SLOTS; ++index)
+    for (Types::U32 index = 0; index < Glink::SNAPSHOT_EDGE_COUNT; ++index)
     {
         EdgeState& state = edges[index];
         const Glink::SavedEdge& entry = saved.edges[index];
 
+        // An edge that had not announced its channels yet still announces all the ones this build has.
+        if (entry.announced != 0) state.channelCount = entry.channelCount;
         state.descriptor = entry.descriptor;
         state.inboundFifo = entry.inboundFifo;
         state.outboundFifo = entry.outboundFifo;
@@ -2259,4 +2380,127 @@ bool Glink::RestoreState(const Glink::SavedState& saved)
     }
 
     return true;
+}
+
+void Glink::SetWpssFirmware(Glink::WpssReceiver receiver, Glink::WpssOpened opened, void* context)
+{
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
+    wpssReceiver = receiver;
+    wpssOpened = opened;
+    wpssContext = context;
+}
+
+void Glink::SaveWpssState(std::vector<Types::U8>& blob)
+{
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
+    const EdgeState& state = edges[static_cast<Types::U32>(Glink::Edge::Wpss)];
+    Types::U32 count = 0;
+
+    StateBlob::PutU64(blob, state.descriptor);
+    StateBlob::PutU64(blob, state.inboundFifo);
+    StateBlob::PutU64(blob, state.outboundFifo);
+    StateBlob::PutU32(blob, state.inboundBytes);
+    StateBlob::PutU32(blob, state.outboundBytes);
+    StateBlob::PutU32(blob, state.nextIntentId);
+    StateBlob::PutU32(blob, state.nextRemoteId);
+    StateBlob::PutU32(blob, (state.attached ? 1u : 0u) | (state.versioned ? 2u : 0u) | (state.announced ? 4u : 0u));
+    StateBlob::PutU32(blob, state.channelCount);
+
+    for (Types::U32 index = 0; index < state.channelCount; ++index)
+    {
+        StateBlob::PutU32(blob, state.channels[index].remoteId);
+        StateBlob::PutU32(blob, state.channels[index].localId);
+        StateBlob::PutU32(blob, state.channels[index].outstanding);
+    }
+
+    for (const IntentSlot& slot : state.intents) count += slot.intentId != 0 ? 1u : 0u;
+
+    StateBlob::PutU32(blob, count);
+
+    for (const IntentSlot& slot : state.intents)
+    {
+        if (slot.intentId == 0) continue;
+
+        StateBlob::PutU32(blob, slot.channelIndex);
+        StateBlob::PutU32(blob, slot.intentId);
+        StateBlob::PutU32(blob, slot.size);
+        StateBlob::PutU32(blob, slot.used ? 1u : 0u);
+    }
+
+    count = 0;
+
+    for (const PendingSlot& slot : state.pending) count += slot.length != 0 ? 1u : 0u;
+
+    StateBlob::PutU32(blob, count);
+
+    for (const PendingSlot& slot : state.pending)
+    {
+        if (slot.length == 0) continue;
+
+        StateBlob::PutU32(blob, slot.channelIndex);
+        StateBlob::PutBytes(blob, std::vector<Types::U8>(slot.buffer, slot.buffer + slot.length));
+    }
+}
+
+bool Glink::RestoreWpssState(StateBlob::Cursor& cursor)
+{
+    std::lock_guard<std::recursive_mutex> guard(edgeLock);
+
+    EdgeState& state = edges[static_cast<Types::U32>(Glink::Edge::Wpss)];
+
+    ConfigureEdge(state, Glink::Edge::Wpss);
+    state.descriptor = StateBlob::GetU64(cursor);
+    state.inboundFifo = StateBlob::GetU64(cursor);
+    state.outboundFifo = StateBlob::GetU64(cursor);
+    state.inboundBytes = StateBlob::GetU32(cursor);
+    state.outboundBytes = StateBlob::GetU32(cursor);
+    state.nextIntentId = StateBlob::GetU32(cursor);
+    state.nextRemoteId = static_cast<Types::U16>(StateBlob::GetU32(cursor));
+
+    const Types::U32 flags = StateBlob::GetU32(cursor);
+
+    state.attached = (flags & 1u) != 0;
+    state.versioned = (flags & 2u) != 0;
+    state.announced = (flags & 4u) != 0;
+
+    if (StateBlob::GetU32(cursor) != state.channelCount) return false;
+
+    for (Types::U32 index = 0; index < state.channelCount; ++index)
+    {
+        state.channels[index].remoteId = static_cast<Types::U16>(StateBlob::GetU32(cursor));
+        state.channels[index].localId = static_cast<Types::U16>(StateBlob::GetU32(cursor));
+        state.channels[index].outstanding = StateBlob::GetU32(cursor);
+    }
+
+    const Types::U32 intents = StateBlob::GetU32(cursor);
+
+    if (intents > Glink::PEER_INTENT_SLOTS) return false;
+
+    for (Types::U32 index = 0; index < intents; ++index)
+    {
+        state.intents[index].channelIndex = StateBlob::GetU32(cursor);
+        state.intents[index].intentId = StateBlob::GetU32(cursor);
+        state.intents[index].size = StateBlob::GetU32(cursor);
+        state.intents[index].used = StateBlob::GetU32(cursor) != 0;
+    }
+
+    const Types::U32 pending = StateBlob::GetU32(cursor);
+
+    if (pending > Glink::PENDING_SLOTS) return false;
+
+    for (Types::U32 index = 0; index < pending; ++index)
+    {
+        std::vector<Types::U8> bytes;
+
+        state.pending[index].channelIndex = StateBlob::GetU32(cursor);
+
+        if (!StateBlob::GetBytes(cursor, bytes) || bytes.size() > sizeof(state.pending[index].buffer)) return false;
+
+        state.pending[index].length = static_cast<Types::U32>(bytes.size());
+        std::memcpy(state.pending[index].buffer, bytes.data(), bytes.size());
+    }
+
+    return !cursor.failed;
 }

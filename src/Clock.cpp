@@ -35,16 +35,51 @@ namespace
     std::atomic<Types::U64> gHostOriginNanos{0};
     std::atomic<bool> gInitialised{false};
     std::atomic<Clock::CounterSource> gCounterSource{nullptr};
-    std::atomic<Types::U64> gCorePosition[Types::NUM_CORES];
+    // In a parallel round every core writes its own position after each instruction: one cache line for each.
+    struct alignas(64) Position
+    {
+        std::atomic<Types::U64> value;
+    };
+
+    Position gCorePosition[Types::NUM_CORES];
+    // The latest time any core has read in the parallel rounds. A core that runs behind the others still never reads a time
+    // earlier than one already seen elsewhere: the system counter is one for the whole machine.
+    alignas(64) std::atomic<Types::U64> gObserved{0};
+    alignas(64)
     std::atomic<Types::U64> gConcurrentFloor{0};
     std::atomic<Types::U32> gActiveCore{0};
 
+    // In a parallel round each worker thread runs one core: its clock is that core's position, and the floor is where the
+    // furthest other core stood when the round began. Null on every other thread.
+    thread_local std::atomic<Types::U64>* tPosition = nullptr;
+    thread_local Types::U64 tFloor = 0;
+
+    std::atomic<Types::U64>& Retired()
+    {
+        return tPosition != nullptr ? *tPosition : gInstructionsRetired;
+    }
+
     Types::U64 ElapsedRetired()
     {
-        const Types::U64 active = gInstructionsRetired.load(std::memory_order_relaxed);
-        const Types::U64 floor = gConcurrentFloor.load(std::memory_order_relaxed);
+        const Types::U64 active = Retired().load(std::memory_order_relaxed);
+        const Types::U64 floor = tPosition != nullptr ? tFloor : gConcurrentFloor.load(std::memory_order_relaxed);
 
         return active > floor ? active : floor;
+    }
+
+    Types::U64 ObservedRetired()
+    {
+        const Types::U64 own = ElapsedRetired();
+        if (tPosition == nullptr) return own;
+
+        Types::U64 seen = gObserved.load(std::memory_order_acquire);
+
+        while (seen < own)
+        {
+            if (gObserved.compare_exchange_weak(seen, own, std::memory_order_acq_rel, std::memory_order_acquire)) return own;
+        }
+
+        return seen;
     }
 
     Types::U64 HighestOtherPosition(Types::U32 exclude)
@@ -55,7 +90,7 @@ namespace
         {
             if (index == exclude) continue;
 
-            const Types::U64 position = gCorePosition[index].load(std::memory_order_relaxed);
+            const Types::U64 position = gCorePosition[index].value.load(std::memory_order_relaxed);
 
             if (position > highest) highest = position;
         }
@@ -67,10 +102,11 @@ namespace
     {
         for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
         {
-            gCorePosition[index].store(position, std::memory_order_relaxed);
+            gCorePosition[index].value.store(position, std::memory_order_relaxed);
         }
 
         gConcurrentFloor.store(0, std::memory_order_relaxed);
+        gObserved.store(0, std::memory_order_relaxed);
         gActiveCore.store(0, std::memory_order_relaxed);
     }
 
@@ -140,11 +176,12 @@ namespace
 
     bool RaiseRetiredTo(Types::U64 target)
     {
-        Types::U64 seen = gInstructionsRetired.load(std::memory_order_relaxed);
+        std::atomic<Types::U64>& retired = Retired();
+        Types::U64 seen = retired.load(std::memory_order_relaxed);
 
         while (seen < target)
         {
-            if (gInstructionsRetired.compare_exchange_weak(seen, target, std::memory_order_relaxed)) return true;
+            if (retired.compare_exchange_weak(seen, target, std::memory_order_relaxed)) return true;
         }
 
         return false;
@@ -245,7 +282,7 @@ Types::U64 Clock::GuestNanos()
         return now - state.hostOriginNanos;
     }
 
-    return ScaleRational(ElapsedRetired(), state.nanosNumerator, state.nanosDenominator);
+    return ScaleRational(ObservedRetired(), state.nanosNumerator, state.nanosDenominator);
 }
 
 void Clock::SetCounterSource(Clock::CounterSource source)
@@ -264,13 +301,21 @@ Types::U64 Clock::CounterValue()
 
     if (state.counterDenominator == 0) return ScaleRational(Clock::GuestNanos(), COUNTER_NUMERATOR, COUNTER_DENOMINATOR);
 
-    return ScaleRational(ElapsedRetired(), state.counterNumerator, state.counterDenominator);
+    return ScaleRational(ObservedRetired(), state.counterNumerator, state.counterDenominator);
 }
 
 void Clock::AdvanceInstructions(Types::U64 retired)
 {
     if (retired == 0) return;
+#if defined(__APPLE__)
     gInstructionsRetired.fetch_add(retired, std::memory_order_relaxed);
+#else
+    // Off macOS every guest core runs on the one emulation thread, the only writer of the count (other threads only read
+    // it), so a plain relaxed load and store is enough and avoids a locked add after every guest instruction.
+    // In a parallel round the thread's own core position takes its place.
+    std::atomic<Types::U64>& count = Retired();
+    count.store(count.load(std::memory_order_relaxed) + retired, std::memory_order_relaxed);
+#endif
 }
 
 Types::U64 Clock::SkipTo(Types::U64 targetNanos)
@@ -312,7 +357,40 @@ Types::U64 Clock::SkippedNanos()
 
 Types::U64* Clock::RetiredCounterStorage()
 {
-    return reinterpret_cast<Types::U64*>(&gInstructionsRetired);
+    return reinterpret_cast<Types::U64*>(&Retired());
+}
+
+void Clock::BeginParallelRound()
+{
+    gCorePosition[gActiveCore.load(std::memory_order_relaxed)].value.store(gInstructionsRetired.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+void Clock::EnterWorker(Types::U32 coreIndex, Types::U64 floor)
+{
+    tPosition = &gCorePosition[coreIndex].value;
+    tFloor = floor;
+}
+
+void Clock::LeaveWorker()
+{
+    tPosition = nullptr;
+}
+
+void Clock::EndParallelRound()
+{
+    const Types::U32 active = gActiveCore.load(std::memory_order_relaxed);
+
+    gInstructionsRetired.store(gCorePosition[active].value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    gConcurrentFloor.store(HighestOtherPosition(active), std::memory_order_relaxed);
+}
+
+Types::U64 Clock::AlignCore(Types::U32 coreIndex)
+{
+    const Types::U64 floor = HighestOtherPosition(coreIndex);
+
+    if (gCorePosition[coreIndex].value.load(std::memory_order_relaxed) < floor) gCorePosition[coreIndex].value.store(floor, std::memory_order_relaxed);
+
+    return floor;
 }
 
 void Clock::SelectCore(Types::U32 coreIndex)
@@ -321,7 +399,7 @@ void Clock::SelectCore(Types::U32 coreIndex)
 
     const Types::U32 active = gActiveCore.load(std::memory_order_relaxed);
 
-    gCorePosition[active].store(gInstructionsRetired.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    gCorePosition[active].value.store(gInstructionsRetired.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
     if (coreIndex == active)
     {
@@ -332,7 +410,7 @@ void Clock::SelectCore(Types::U32 coreIndex)
     const Types::U64 elapsed = ElapsedRetired();
 
     gConcurrentFloor.store(elapsed, std::memory_order_relaxed);
-    gInstructionsRetired.store(gCorePosition[coreIndex].load(std::memory_order_relaxed), std::memory_order_relaxed);
+    gInstructionsRetired.store(gCorePosition[coreIndex].value.load(std::memory_order_relaxed), std::memory_order_relaxed);
     gActiveCore.store(coreIndex, std::memory_order_relaxed);
     gConcurrentFloor.store(HighestOtherPosition(coreIndex), std::memory_order_relaxed);
 }
@@ -344,6 +422,17 @@ void Clock::ParkCore(Types::U32 coreIndex)
     const Types::U64 elapsed = ElapsedRetired();
     const Types::U32 active = gActiveCore.load(std::memory_order_relaxed);
 
+    if (tPosition != nullptr)
+    {
+        // From inside a parallel round (PSCI): only the position matters, the scheduler thread rebuilds the rest afterwards.
+        if (gCorePosition[coreIndex].value.load(std::memory_order_relaxed) < elapsed)
+        {
+            gCorePosition[coreIndex].value.store(elapsed, std::memory_order_relaxed);
+        }
+
+        return;
+    }
+
     if (coreIndex == active)
     {
         if (gInstructionsRetired.load(std::memory_order_relaxed) < elapsed)
@@ -351,13 +440,13 @@ void Clock::ParkCore(Types::U32 coreIndex)
             gInstructionsRetired.store(elapsed, std::memory_order_relaxed);
         }
 
-        gCorePosition[coreIndex].store(gInstructionsRetired.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        gCorePosition[coreIndex].value.store(gInstructionsRetired.load(std::memory_order_relaxed), std::memory_order_relaxed);
         return;
     }
 
-    if (gCorePosition[coreIndex].load(std::memory_order_relaxed) < elapsed)
+    if (gCorePosition[coreIndex].value.load(std::memory_order_relaxed) < elapsed)
     {
-        gCorePosition[coreIndex].store(elapsed, std::memory_order_relaxed);
+        gCorePosition[coreIndex].value.store(elapsed, std::memory_order_relaxed);
         gConcurrentFloor.store(HighestOtherPosition(active), std::memory_order_relaxed);
     }
 }
@@ -373,12 +462,29 @@ Types::U64 Clock::CorePosition(Types::U32 coreIndex)
 
     if (coreIndex == gActiveCore.load(std::memory_order_relaxed)) return gInstructionsRetired.load(std::memory_order_relaxed);
 
-    return gCorePosition[coreIndex].load(std::memory_order_relaxed);
+    return gCorePosition[coreIndex].value.load(std::memory_order_relaxed);
 }
 
 Types::U64 Clock::ElapsedInstructions()
 {
     return ElapsedRetired();
+}
+
+Types::U64 Clock::RetiredAtNanos(Types::U64 nanos)
+{
+    StateSnapshot state = LoadState();
+    if (!state.initialised || state.mode != Clock::Mode::InstructionDriven) return Clock::NO_RETIRED_THRESHOLD;
+    if (state.nanosNumerator == 0 || state.nanosDenominator == 0) return Clock::NO_RETIRED_THRESHOLD;
+
+    // GuestNanos() is ScaleRational(retired, num, den), which never decreases as retired grows: start from the inverse
+    // and step to the first count that reaches nanos.
+    Types::U64 retired = ScaleRational(nanos, state.nanosDenominator, state.nanosNumerator);
+    if (retired == U64_MAX_VALUE) return Clock::NO_RETIRED_THRESHOLD;
+
+    while (retired != U64_MAX_VALUE && ScaleRational(retired, state.nanosNumerator, state.nanosDenominator) < nanos) ++retired;
+    while (retired > 0 && ScaleRational(retired - 1, state.nanosNumerator, state.nanosDenominator) >= nanos) --retired;
+
+    return retired;
 }
 
 Types::U64 Clock::HostNanos()

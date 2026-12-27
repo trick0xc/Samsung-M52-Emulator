@@ -24,16 +24,8 @@ static float RoundNeonFloat(Arm32::State& state, float value)
     return std::copysign(0.0F, value);
 }
 
-bool Arm32Internal::ExecuteNeon(Arm32Internal::Context& context, Types::U32 instruction)
+static bool ExecuteNeonDirect(Arm32Internal::Context& context, Types::U32 instruction)
 {
-    if (context.state.cpsr & FLAG_T)
-    {
-        const Types::U32 prefix = instruction >> 24;
-        if (prefix == 0xEF || prefix == 0xFF)
-            instruction = (instruction & 0xFFFFFF) | 0xF2000000 | ((instruction >> 4) & 0x1000000);
-        else if (prefix == 0xF9) instruction = (instruction & 0xFFFFFF) | 0xF4000000;
-        else return false;
-    }
     if ((instruction & 0xFE000000) != 0xF2000000 && (instruction & 0xFF000000) != 0xF4000000) return false;
     auto& state = context.state;
     if (!state.floatingEnabled)
@@ -826,4 +818,17 @@ bool Arm32Internal::ExecuteNeon(Arm32Internal::Context& context, Types::U32 inst
         return true;
     }
     return false;
+}
+
+bool Arm32Internal::ExecuteNeon(Arm32Internal::Context& context, Types::U32 instruction)
+{
+    if (context.state.cpsr & Arm32Internal::FLAG_T)
+    {
+        const Types::U32 prefix = instruction >> 24;
+        if (prefix == 0xEF || prefix == 0xFF)
+            instruction = (instruction & 0xFFFFFF) | 0xF2000000 | ((instruction >> 4) & 0x1000000);
+        else if (prefix == 0xF9) instruction = (instruction & 0xFFFFFF) | 0xF4000000;
+        else return false;
+    }
+    return ExecuteNeonDirect(context, instruction) || ExecuteNeonBridge(context, instruction);
 }

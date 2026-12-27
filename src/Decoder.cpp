@@ -1727,7 +1727,12 @@ static void DecodeSimdModifiedImmediate(Types::U32 raw, Decoder::Instruction& ou
         return;
     }
 
-    if (cmode == 15 && o2 != 0) return;
+    if (cmode == 15 && o2 != 0)
+    {
+        out.immediate = static_cast<Types::I64>(ExpandHalfImmediate(imm8) * 0x0001000100010001ull);
+        out.op = Decoder::Op::FmovVecImm;
+        return;
+    }
 
     out.op = (op != 0 && cmode != 14) ? Decoder::Op::MvniVec : Decoder::Op::MoviVec;
 }
@@ -1887,6 +1892,7 @@ static Decoder::Op FloatingThreeSameOp(Types::U32 unsignedBit, Types::U32 opcode
         return Decoder::Op::Unknown;
     }
 
+    if (opcode == 0x18) return alternate ? Decoder::Op::FminnmpVec : Decoder::Op::FmaxnmpVec;
     if (opcode == 0x1A) return alternate ? Decoder::Op::FabdVec : Decoder::Op::FaddpVec;
     if (opcode == 0x1B && alternate == 0) return Decoder::Op::FmulVec;
     if (opcode == 0x1C) return alternate ? Decoder::Op::FcmgtVec : Decoder::Op::FcmgeVec;
@@ -1910,6 +1916,17 @@ static void DecodeSimdThreeSame(Types::U32 raw, Decoder::Instruction& out)
     {
         SetArrangement(out, 0, wide);
         out.op = THREE_SAME_LOGIC[(unsignedBit << 2) | size];
+        return;
+    }
+
+    // FMLAL, FMLAL2, FMLSL and FMLSL2: halves widened to singles; the "2" forms (U = 1) read the upper half.
+    if ((unsignedBit == 0 && opcode == 0x1D) || (unsignedBit != 0 && opcode == 0x19))
+    {
+        if (Bit(raw, 22) != 0) return;
+
+        SetArrangement(out, 2, wide);
+        out.index2 = static_cast<Types::U8>(unsignedBit);
+        out.op = Bit(raw, 23) ? Decoder::Op::FmlslVec : Decoder::Op::FmlalVec;
         return;
     }
 
@@ -1957,6 +1974,7 @@ static Decoder::Op TwoRegisterMiscOp(Types::U32 unsignedBit, Types::U32 opcode, 
             case 0x08: return Decoder::Op::CmgtZeroVec;
             case 0x09: return Decoder::Op::CmeqZeroVec;
             case 0x0A: return Decoder::Op::CmltZeroVec;
+            case 0x03: return Decoder::Op::SuqaddVec;
             case 0x0B: return Decoder::Op::AbsVec;
             case 0x0C: sizeMask = 0xC; floating = true; return Decoder::Op::FcmgtZeroVec;
             case 0x0D: sizeMask = 0xC; floating = true; return Decoder::Op::FcmeqZeroVec;
@@ -1970,7 +1988,10 @@ static Decoder::Op TwoRegisterMiscOp(Types::U32 unsignedBit, Types::U32 opcode, 
             case 0x19: floating = true; return (size < 2) ? Decoder::Op::FrintMVec : Decoder::Op::FrintZVec;
             case 0x1A: floating = true; return (size < 2) ? Decoder::Op::FcvtnsVec : Decoder::Op::FcvtpsVec;
             case 0x1B: floating = true; return (size < 2) ? Decoder::Op::FcvtmsVec : Decoder::Op::FcvtzsVec;
-            case 0x1C: sizeMask = 0x3; floating = true; return Decoder::Op::FcvtasVec;
+            case 0x1C:
+                sizeMask = 0x7;
+                floating = true;
+                return (size < 2) ? Decoder::Op::FcvtasVec : Decoder::Op::UrecpeVec;
             case 0x1D: floating = true; return (size < 2) ? Decoder::Op::ScvtfVec : Decoder::Op::FrecpeVec;
             case 0x1E: sizeMask = 0x3; floating = true; return Decoder::Op::Frint32ZVec;
             case 0x1F: sizeMask = 0x3; floating = true; return Decoder::Op::Frint64ZVec;
@@ -1982,6 +2003,7 @@ static Decoder::Op TwoRegisterMiscOp(Types::U32 unsignedBit, Types::U32 opcode, 
     {
         case 0x00: sizeMask = 0x3; return Decoder::Op::Rev32Vec;
         case 0x02: sizeMask = 0x7; return Decoder::Op::UaddlpVec;
+        case 0x03: return Decoder::Op::UsqaddVec;
         case 0x04: sizeMask = 0x7; return Decoder::Op::ClzVec;
         case 0x05: sizeMask = 0x3; return (size == 0) ? Decoder::Op::NotVec : Decoder::Op::RbitVec;
         case 0x06: sizeMask = 0x7; return Decoder::Op::UadalpVec;
@@ -1995,11 +2017,15 @@ static Decoder::Op TwoRegisterMiscOp(Types::U32 unsignedBit, Types::U32 opcode, 
         case 0x12: sizeMask = 0x7; return Decoder::Op::SqxtunVec;
         case 0x13: sizeMask = 0x7; return Decoder::Op::ShllVec;
         case 0x14: sizeMask = 0x7; return Decoder::Op::UqxtnVec;
+        case 0x16: sizeMask = 0x2; floating = true; return Decoder::Op::FcvtxnVec;
         case 0x18: sizeMask = 0x3; floating = true; return Decoder::Op::FrintAVec;
         case 0x19: floating = true; return (size < 2) ? Decoder::Op::FrintXVec : Decoder::Op::FrintIVec;
         case 0x1A: floating = true; return (size < 2) ? Decoder::Op::FcvtnuVec : Decoder::Op::FcvtpuVec;
         case 0x1B: floating = true; return (size < 2) ? Decoder::Op::FcvtmuVec : Decoder::Op::FcvtzuVec;
-        case 0x1C: sizeMask = 0x3; floating = true; return Decoder::Op::FcvtauVec;
+        case 0x1C:
+            sizeMask = 0x7;
+            floating = true;
+            return (size < 2) ? Decoder::Op::FcvtauVec : Decoder::Op::UrsqrteVec;
         case 0x1D: floating = true; return (size < 2) ? Decoder::Op::UcvtfVec : Decoder::Op::FrsqrteVec;
         case 0x1E: sizeMask = 0x3; floating = true; return Decoder::Op::Frint32XVec;
         case 0x1F:
@@ -2038,7 +2064,7 @@ static void DecodeSimdTwoRegisterMisc(Types::U32 raw, Decoder::Instruction& out)
         if (((sizeMask >> size) & 1u) == 0) return;
 
         const Types::U32 sizeBit = Bit(raw, 22);
-        const bool widensOrNarrows = op == Decoder::Op::FcvtlVec || op == Decoder::Op::FcvtnVec;
+        const bool widensOrNarrows = op == Decoder::Op::FcvtlVec || op == Decoder::Op::FcvtnVec || op == Decoder::Op::FcvtxnVec;
 
         if (sizeBit != 0 && !wide && !widensOrNarrows) return;
 
@@ -2053,6 +2079,9 @@ static void DecodeSimdTwoRegisterMisc(Types::U32 raw, Decoder::Instruction& out)
     SetArrangement(out, size, wide);
 
     if (op == Decoder::Op::XtnVec) out.elementCount = static_cast<Types::U8>(8u >> size);
+
+    // RBIT reverses each byte; its size field only tells it apart from NOT.
+    if (op == Decoder::Op::RbitVec) SetArrangement(out, 0, wide);
 
     out.op = op;
 }
@@ -2088,7 +2117,8 @@ static void DecodeSimdTwoRegisterMiscFp16(Types::U32 raw, Decoder::Instruction& 
     const Decoder::Op op = TwoRegisterMiscOp(unsignedBit, opcode, selector ? 2u : 0u, sizeMask, floating);
 
     if (op == Decoder::Op::Unknown || !floating) return;
-    if (op == Decoder::Op::FcvtnVec || op == Decoder::Op::FcvtlVec) return;
+    if (op == Decoder::Op::FcvtnVec || op == Decoder::Op::FcvtlVec || op == Decoder::Op::FcvtxnVec) return;
+    if (op == Decoder::Op::UrecpeVec || op == Decoder::Op::UrsqrteVec) return;
     if (((sizeMask >> (selector ? 2u : 0u)) & 1u) == 0) return;
 
     out.rd = static_cast<Types::U8>(Bits(raw, 4, 0));
@@ -2268,6 +2298,16 @@ static void DecodeSimdThreeSameExtra(Types::U32 raw, Decoder::Instruction& out)
         return;
     }
 
+    if (unsignedBit != 0 && opcode <= 1)
+    {
+        if (size != 1 && size != 2) return;
+
+        SetCommonRegisters(raw, out);
+        SetArrangement(out, size, wide);
+        out.op = (opcode == 0) ? Decoder::Op::SqrdmlahVec : Decoder::Op::SqrdmlshVec;
+        return;
+    }
+
     if (size != 2) return;
 
     if (opcode == 2) op = unsignedBit ? Decoder::Op::UdotVec : Decoder::Op::SdotVec;
@@ -2297,6 +2337,20 @@ static void DecodeSimdIndexedElement(Types::U32 raw, Decoder::Instruction& out)
     Decoder::Op op = Decoder::Op::Unknown;
     bool widening = false;
     bool floating = false;
+
+    if (size == 2 && (opcode & 0xBu) == (unsignedBit ? 8u : 0u))
+    {
+        out.rd = static_cast<Types::U8>(Bits(raw, 4, 0));
+        out.rn = static_cast<Types::U8>(Bits(raw, 9, 5));
+        out.rm = static_cast<Types::U8>(Bits(raw, 19, 16));
+        out.index = static_cast<Types::U8>((highBit << 2) | (lowBit << 1) | modifier);
+        out.index2 = static_cast<Types::U8>(unsignedBit);
+        out.elementSize = 4;
+        out.elementCount = static_cast<Types::U8>(wide ? 4u : 2u);
+        out.is64Bit = wide;
+        out.op = (opcode & 4u) ? Decoder::Op::FmlslElem : Decoder::Op::FmlalElem;
+        return;
+    }
 
     if (unsignedBit != 0 && (opcode & 9u) == 1u)
     {
@@ -2349,6 +2403,8 @@ static void DecodeSimdIndexedElement(Types::U32 raw, Decoder::Instruction& out)
         if (opcode == 6) { op = Decoder::Op::UmlslElem; widening = true; }
         if (opcode == 9) { op = Decoder::Op::FmulxElem; floating = true; }
         if (opcode == 10) { op = Decoder::Op::UmullElem; widening = true; }
+        if (opcode == 13) op = Decoder::Op::SqrdmlahElem;
+        if (opcode == 15) op = Decoder::Op::SqrdmlshElem;
         if (opcode == 14) op = Decoder::Op::UdotElem;
     }
 
@@ -2616,47 +2672,123 @@ static void DecodeSimdScalarThreeSame(Types::U32 raw, Decoder::Instruction& out)
     out.op = op;
 }
 
+static void DecodeSimdScalarThreeSameFp16(Types::U32 raw, Decoder::Instruction& out)
+{
+    const Decoder::Op op = ScalarThreeSameFloatingOp(Bit(raw, 29), Bits(raw, 13, 11) + 0x18u, Bit(raw, 23));
+
+    if (op == Decoder::Op::Unknown) return;
+
+    SetCommonRegisters(raw, out);
+    out.elementSize = 2;
+    out.elementCount = 1;
+    out.op = op;
+}
+
+static void DecodeSimdScalarThreeSameExtra(Types::U32 raw, Decoder::Instruction& out)
+{
+    const Types::U32 opcode = Bits(raw, 14, 11);
+    const Types::U32 size = Bits(raw, 23, 22);
+
+    if (Bit(raw, 29) == 0 || opcode > 1) return;
+    if (size != 1 && size != 2) return;
+
+    SetCommonRegisters(raw, out);
+    out.elementSize = static_cast<Types::U8>(1u << size);
+    out.elementCount = 1;
+    out.op = (opcode == 0) ? Decoder::Op::SqrdmlahVec : Decoder::Op::SqrdmlshVec;
+}
+
+static void DecodeSimdScalarThreeDifferent(Types::U32 raw, Decoder::Instruction& out)
+{
+    const Types::U32 opcode = Bits(raw, 15, 12);
+    const Types::U32 size = Bits(raw, 23, 22);
+
+    Decoder::Op op = Decoder::Op::Unknown;
+
+    if (opcode == 9) op = Decoder::Op::SqdmlalVec;
+    if (opcode == 11) op = Decoder::Op::SqdmlslVec;
+    if (opcode == 13) op = Decoder::Op::SqdmullVec;
+
+    if (op == Decoder::Op::Unknown || Bit(raw, 29) != 0) return;
+    if (size != 1 && size != 2) return;
+
+    SetCommonRegisters(raw, out);
+    out.elementSize = static_cast<Types::U8>(1u << size);
+    out.elementCount = 1;
+    out.op = op;
+}
+
+static Decoder::Op ScalarTwoRegisterFloatingOp(Types::U32 unsignedBit, Types::U32 opcode, bool alternate)
+{
+    if (alternate)
+    {
+        if (opcode == 0x0C) return unsignedBit ? Decoder::Op::FcmgeZeroVec : Decoder::Op::FcmgtZeroVec;
+        if (opcode == 0x0D) return unsignedBit ? Decoder::Op::FcmleZeroVec : Decoder::Op::FcmeqZeroVec;
+        if (opcode == 0x0E && unsignedBit == 0) return Decoder::Op::FcmltZeroVec;
+        if (opcode == 0x1A) return unsignedBit ? Decoder::Op::FcvtpuVec : Decoder::Op::FcvtpsVec;
+        if (opcode == 0x1B) return unsignedBit ? Decoder::Op::FcvtzuVec : Decoder::Op::FcvtzsVec;
+        if (opcode == 0x1D) return unsignedBit ? Decoder::Op::FrsqrteVec : Decoder::Op::FrecpeVec;
+        if (opcode == 0x1F && unsignedBit == 0) return Decoder::Op::FrecpxVec;
+
+        return Decoder::Op::Unknown;
+    }
+
+    if (opcode == 0x1A) return unsignedBit ? Decoder::Op::FcvtnuVec : Decoder::Op::FcvtnsVec;
+    if (opcode == 0x1B) return unsignedBit ? Decoder::Op::FcvtmuVec : Decoder::Op::FcvtmsVec;
+    if (opcode == 0x1C) return unsignedBit ? Decoder::Op::FcvtauVec : Decoder::Op::FcvtasVec;
+    if (opcode == 0x1D) return unsignedBit ? Decoder::Op::UcvtfVec : Decoder::Op::ScvtfVec;
+
+    return Decoder::Op::Unknown;
+}
+
+static Decoder::Op ScalarTwoRegisterIntegerOp(Types::U32 unsignedBit, Types::U32 opcode, Types::U32 size)
+{
+    switch (opcode)
+    {
+        case 0x03: return unsignedBit ? Decoder::Op::UsqaddVec : Decoder::Op::SuqaddVec;
+        case 0x07: return unsignedBit ? Decoder::Op::SqnegVec : Decoder::Op::SqabsVec;
+        case 0x12: return (unsignedBit != 0 && size != 3) ? Decoder::Op::SqxtunVec : Decoder::Op::Unknown;
+        case 0x14:
+            if (size == 3) return Decoder::Op::Unknown;
+            return unsignedBit ? Decoder::Op::UqxtnVec : Decoder::Op::SqxtnVec;
+        default: break;
+    }
+
+    if (size != 3) return Decoder::Op::Unknown;
+    if (opcode == 0x08) return unsignedBit ? Decoder::Op::CmgeZeroVec : Decoder::Op::CmgtZeroVec;
+    if (opcode == 0x09) return unsignedBit ? Decoder::Op::CmleZeroVec : Decoder::Op::CmeqZeroVec;
+    if (opcode == 0x0A && unsignedBit == 0) return Decoder::Op::CmltZeroVec;
+    if (opcode == 0x0B) return unsignedBit ? Decoder::Op::NegScalar : Decoder::Op::AbsScalar;
+
+    return Decoder::Op::Unknown;
+}
+
 static void DecodeSimdScalarTwoRegisterMisc(Types::U32 raw, Decoder::Instruction& out)
 {
     const Types::U32 opcode = Bits(raw, 16, 12);
     const Types::U32 size = Bits(raw, 23, 22);
     const Types::U32 unsignedBit = Bit(raw, 29);
 
-    Decoder::Op op = Decoder::Op::Unknown;
-
-    if (size == 3)
-    {
-        if (opcode == 0x08) op = unsignedBit ? Decoder::Op::CmgeZeroVec : Decoder::Op::CmgtZeroVec;
-        if (opcode == 0x09) op = unsignedBit ? Decoder::Op::CmleZeroVec : Decoder::Op::CmeqZeroVec;
-        if (opcode == 0x0A && unsignedBit == 0) op = Decoder::Op::CmltZeroVec;
-        if (opcode == 0x0B) op = unsignedBit ? Decoder::Op::NegScalar : Decoder::Op::AbsScalar;
-    }
-
-    if (op == Decoder::Op::Unknown && size >= 2)
-    {
-        if (opcode == 0x0C) op = unsignedBit ? Decoder::Op::FcmgeZeroVec : Decoder::Op::FcmgtZeroVec;
-        if (opcode == 0x0D) op = unsignedBit ? Decoder::Op::FcmleZeroVec : Decoder::Op::FcmeqZeroVec;
-        if (opcode == 0x0E && unsignedBit == 0) op = Decoder::Op::FcmltZeroVec;
-        if (opcode == 0x1A) op = unsignedBit ? Decoder::Op::FcvtpuVec : Decoder::Op::FcvtpsVec;
-        if (opcode == 0x1B) op = unsignedBit ? Decoder::Op::FcvtzuVec : Decoder::Op::FcvtzsVec;
-        if (opcode == 0x1D) op = unsignedBit ? Decoder::Op::FrsqrteVec : Decoder::Op::FrecpeVec;
-    }
-
-    if (op == Decoder::Op::Unknown && size < 2)
-    {
-        if (opcode == 0x1A) op = unsignedBit ? Decoder::Op::FcvtnuVec : Decoder::Op::FcvtnsVec;
-        if (opcode == 0x1B) op = unsignedBit ? Decoder::Op::FcvtmuVec : Decoder::Op::FcvtmsVec;
-        if (opcode == 0x1C) op = unsignedBit ? Decoder::Op::FcvtauVec : Decoder::Op::FcvtasVec;
-        if (opcode == 0x1D) op = unsignedBit ? Decoder::Op::UcvtfVec : Decoder::Op::ScvtfVec;
-    }
-
-    if (op == Decoder::Op::Unknown) return;
-
     out.rd = static_cast<Types::U8>(Bits(raw, 4, 0));
     out.rn = static_cast<Types::U8>(Bits(raw, 9, 5));
-    out.elementSize = static_cast<Types::U8>(((size & 1u) != 0) ? 8u : 4u);
     out.elementCount = 1;
-    out.op = op;
+    out.elementSize = static_cast<Types::U8>(1u << size);
+    out.op = ScalarTwoRegisterIntegerOp(unsignedBit, opcode, size);
+
+    if (out.op != Decoder::Op::Unknown) return;
+
+    out.elementSize = static_cast<Types::U8>(((size & 1u) != 0) ? 8u : 4u);
+    out.op = (unsignedBit != 0 && opcode == 0x16 && size == 1) ? Decoder::Op::FcvtxnScalar
+                                                               : ScalarTwoRegisterFloatingOp(unsignedBit, opcode, size >= 2);
+}
+
+static void DecodeSimdScalarTwoRegisterMiscFp16(Types::U32 raw, Decoder::Instruction& out)
+{
+    out.rd = static_cast<Types::U8>(Bits(raw, 4, 0));
+    out.rn = static_cast<Types::U8>(Bits(raw, 9, 5));
+    out.elementSize = 2;
+    out.elementCount = 1;
+    out.op = ScalarTwoRegisterFloatingOp(Bit(raw, 29), Bits(raw, 16, 12), Bit(raw, 23) != 0);
 }
 
 static void DecodeSimdScalarPairwise(Types::U32 raw, Decoder::Instruction& out)
@@ -2723,24 +2855,40 @@ static void DecodeSimdScalarShiftImmediate(Types::U32 raw, Decoder::Instruction&
         return;
     }
 
-    if ((immh & 8u) == 0) return;
-
     const Types::U32 immhb = (immh << 3) | immb;
+    const Types::U32 elementBits = 8u << HighestSetBit(immh);
 
     Decoder::Op op = Decoder::Op::Unknown;
     bool rightShift = true;
+    bool narrowing = false;
+    bool anySize = false;
 
-    if (unsignedBit == 0 && opcode == 0x00) op = Decoder::Op::SshrScalar;
-    if (unsignedBit != 0 && opcode == 0x00) op = Decoder::Op::UshrScalar;
-    if (opcode == 0x0A && unsignedBit == 0) { op = Decoder::Op::ShlScalar; rightShift = false; }
+    switch (opcode)
+    {
+        case 0x00: op = unsignedBit ? Decoder::Op::UshrScalar : Decoder::Op::SshrScalar; break;
+        case 0x02: op = unsignedBit ? Decoder::Op::UsraVec : Decoder::Op::SsraVec; break;
+        case 0x04: op = unsignedBit ? Decoder::Op::UrshrVec : Decoder::Op::SrshrVec; break;
+        case 0x06: op = unsignedBit ? Decoder::Op::UrsraVec : Decoder::Op::SrsraVec; break;
+        case 0x08: if (unsignedBit != 0) op = Decoder::Op::SriVec; break;
+        case 0x0A: op = unsignedBit ? Decoder::Op::SliVec : Decoder::Op::ShlScalar; rightShift = false; break;
+        case 0x0C: if (unsignedBit != 0) op = Decoder::Op::SqshluImmVec; rightShift = false; anySize = true; break;
+        case 0x0E: op = unsignedBit ? Decoder::Op::UqshlImmVec : Decoder::Op::SqshlImmVec; rightShift = false; anySize = true; break;
+        case 0x10: if (unsignedBit != 0) op = Decoder::Op::SqshrunVec; narrowing = true; break;
+        case 0x11: if (unsignedBit != 0) op = Decoder::Op::SqrshrunVec; narrowing = true; break;
+        case 0x12: op = unsignedBit ? Decoder::Op::UqshrnVec : Decoder::Op::SqshrnVec; narrowing = true; break;
+        case 0x13: op = unsignedBit ? Decoder::Op::UqrshrnVec : Decoder::Op::SqrshrnVec; narrowing = true; break;
+        default: break;
+    }
 
     if (op == Decoder::Op::Unknown) return;
+    if (narrowing && elementBits == 64) return;
+    if (!narrowing && !anySize && elementBits != 64) return;
 
     out.rd = static_cast<Types::U8>(Bits(raw, 4, 0));
     out.rn = static_cast<Types::U8>(Bits(raw, 9, 5));
-    out.elementSize = 8;
+    out.elementSize = static_cast<Types::U8>(elementBits / 8u);
     out.elementCount = 1;
-    out.immediate = rightShift ? static_cast<Types::I64>(128u - immhb) : static_cast<Types::I64>(immhb - 64u);
+    out.immediate = rightShift ? static_cast<Types::I64>((2u * elementBits) - immhb) : static_cast<Types::I64>(immhb - elementBits);
     out.op = op;
 }
 
@@ -2754,16 +2902,24 @@ static void DecodeSimdScalarIndexedElement(Types::U32 raw, Decoder::Instruction&
     const Types::U32 modifier = Bit(raw, 20);
 
     Decoder::Op op = Decoder::Op::Unknown;
+    bool integer = false;
 
     if (unsignedBit == 0)
     {
         if (opcode == 1) op = Decoder::Op::FmlaElem;
         if (opcode == 5) op = Decoder::Op::FmlsElem;
         if (opcode == 9) op = Decoder::Op::FmulElem;
+        if (opcode == 3) { op = Decoder::Op::SqdmlalElem; integer = true; }
+        if (opcode == 7) { op = Decoder::Op::SqdmlslElem; integer = true; }
+        if (opcode == 11) { op = Decoder::Op::SqdmullElem; integer = true; }
+        if (opcode == 12) { op = Decoder::Op::SqdmulhElem; integer = true; }
+        if (opcode == 13) { op = Decoder::Op::SqrdmulhElem; integer = true; }
     }
     else
     {
         if (opcode == 9) op = Decoder::Op::FmulxElem;
+        if (opcode == 13) { op = Decoder::Op::SqrdmlahElem; integer = true; }
+        if (opcode == 15) { op = Decoder::Op::SqrdmlshElem; integer = true; }
     }
 
     if (op == Decoder::Op::Unknown) return;
@@ -2771,7 +2927,9 @@ static void DecodeSimdScalarIndexedElement(Types::U32 raw, Decoder::Instruction&
     Types::U32 elementSize = 0;
     Types::U32 elementIndex = 0;
 
-    if (size == 0)
+    if (integer && size != 1 && size != 2) return;
+
+    if (size == (integer ? 1u : 0u))
     {
         elementSize = 2;
         elementIndex = (highBit << 2) | (lowBit << 1) | modifier;
@@ -3442,7 +3600,11 @@ static void DecodeSimdFpDataProcessing(Types::U32 raw, Decoder::Instruction& out
         if ((raw & 0xFF3E0C00u) == 0x5E280800u) { DecodeCryptoTwoRegister(raw, out); return; }
         if ((raw & 0xFF208C00u) == 0x5E000000u) { DecodeCryptoThreeRegister(raw, out); return; }
         if ((raw & 0xDFE08400u) == 0x5E000400u) { DecodeSimdScalarCopy(raw, out); return; }
+        if ((raw & 0xDF60C400u) == 0x5E400400u) { DecodeSimdScalarThreeSameFp16(raw, out); return; }
+        if ((raw & 0xDF208400u) == 0x5E008400u) { DecodeSimdScalarThreeSameExtra(raw, out); return; }
         if ((raw & 0xDF200400u) == 0x5E200400u) { DecodeSimdScalarThreeSame(raw, out); return; }
+        if ((raw & 0xDF200C00u) == 0x5E200000u) { DecodeSimdScalarThreeDifferent(raw, out); return; }
+        if ((raw & 0xDF7E0C00u) == 0x5E780800u) { DecodeSimdScalarTwoRegisterMiscFp16(raw, out); return; }
         if ((raw & 0xDF3E0C00u) == 0x5E300800u) { DecodeSimdScalarPairwise(raw, out); return; }
         if ((raw & 0xDF3E0C00u) == 0x5E200800u) { DecodeSimdScalarTwoRegisterMisc(raw, out); return; }
         if ((raw & 0xDF800400u) == 0x5F000400u) { DecodeSimdScalarShiftImmediate(raw, out); return; }
@@ -3514,22 +3676,36 @@ static const DecodeFunction TOP_LEVEL_TABLE[TOP_LEVEL_SLOTS] =
     DecodeSimdFp
 };
 
-static constexpr Types::U32 DECODE_CACHE_SLOTS = 2048;
+// 64K lines (8 MiB): with 2048 the kernel plus userspace code missed often, and decoding again showed up as ~5% of the
+// host time on top of the lookup itself (sampled on the M52 recovery). The index is the top 16 bits of the hash.
+static constexpr Types::U32 DECODE_CACHE_BITS = Decoder::CACHE_BITS;
+static constexpr Types::U32 DECODE_CACHE_SLOTS = 1u << DECODE_CACHE_BITS;
 static constexpr Types::U32 DECODE_CACHE_MASK = DECODE_CACHE_SLOTS - 1;
 static constexpr Types::U32 DECODE_CACHE_MIX = 2654435761u;
 
-struct alignas(64) DecodeLine
-{
-    Types::U32 tag;
-    bool valid;
-    Decoder::Instruction instruction;
-};
+using DecodeLine = Decoder::Line;
 
-static DecodeLine decodeCache[DECODE_CACHE_SLOTS];
+DecodeLine Decoder::cacheLines[DECODE_CACHE_SLOTS];
+
+// The scheduler thread uses the static lines; each parallel worker has its own, because a line is several words wide and is
+// replaced without a lock.
+thread_local DecodeLine* Decoder::threadLines = Decoder::cacheLines;
+
+void Decoder::PrepareThread()
+{
+    if (threadLines == cacheLines) threadLines = new DecodeLine[DECODE_CACHE_SLOTS]();
+}
+
+void Decoder::ReleaseThread()
+{
+    if (threadLines != cacheLines) delete[] threadLines;
+
+    threadLines = cacheLines;
+}
 
 static Types::U32 DecodeSlot(Types::U32 raw)
 {
-    return ((raw * DECODE_CACHE_MIX) >> 13) & DECODE_CACHE_MASK;
+    return ((raw * DECODE_CACHE_MIX) >> (32u - DECODE_CACHE_BITS)) & DECODE_CACHE_MASK;
 }
 
 Types::Status Decoder::Initialise()
@@ -3541,7 +3717,7 @@ Types::Status Decoder::Initialise()
 
     for (Types::U32 index = 0; index < DECODE_CACHE_SLOTS; ++index)
     {
-        decodeCache[index].valid = false;
+        cacheLines[index].valid = false;
     }
 
     return Types::Status::Ok;
@@ -3549,7 +3725,28 @@ Types::Status Decoder::Initialise()
 
 const Decoder::Instruction* Decoder::DecodeCached(Types::U32 raw)
 {
-    DecodeLine& line = decodeCache[DecodeSlot(raw)];
+    DecodeLine& line = threadLines[DecodeSlot(raw)];
+
+    if (line.valid && line.tag == raw) return &line.instruction;
+
+    Instruction decoded = {};
+
+    ResetInstruction(raw, decoded);
+
+    TOP_LEVEL_TABLE[Bits(raw, 28, 25)](raw, decoded);
+
+    if (decoded.op != Op::Unknown) decoded.group = GroupOf(decoded.op);
+
+    line.instruction = decoded;
+    line.tag = raw;
+    line.valid = true;
+
+    return &line.instruction;
+}
+
+const Decoder::Instruction* Decoder::DecodeCachedAt(Types::U64 location, Types::U32 raw)
+{
+    DecodeLine& line = threadLines[static_cast<Types::U32>(location >> 2) & DECODE_CACHE_MASK];
 
     if (line.valid && line.tag == raw) return &line.instruction;
 
@@ -4286,6 +4483,23 @@ const char* Decoder::OpName(Op op)
         case Op::FrintXVec: return "frint_x_vec";
         case Op::FrintIVec: return "frint_i_vec";
         case Op::FcvtnVec: return "fcvtn_vec";
+        case Op::SqrdmlahVec: return "sqrdmlah_vec";
+        case Op::SqrdmlshVec: return "sqrdmlsh_vec";
+        case Op::SqrdmlahElem: return "sqrdmlah_elem";
+        case Op::SqrdmlshElem: return "sqrdmlsh_elem";
+        case Op::FmlalVec: return "fmlal_vec";
+        case Op::FmlslVec: return "fmlsl_vec";
+        case Op::FmlalElem: return "fmlal_elem";
+        case Op::FmlslElem: return "fmlsl_elem";
+        case Op::FmaxnmpVec: return "fmaxnmp_vec";
+        case Op::FminnmpVec: return "fminnmp_vec";
+        case Op::FrecpxVec: return "frecpx_vec";
+        case Op::UrecpeVec: return "urecpe_vec";
+        case Op::UrsqrteVec: return "ursqrte_vec";
+        case Op::SuqaddVec: return "suqadd_vec";
+        case Op::UsqaddVec: return "usqadd_vec";
+        case Op::FcvtxnVec: return "fcvtxn_vec";
+        case Op::FcvtxnScalar: return "fcvtxn_scalar";
         case Op::FcvtlVec: return "fcvtl_vec";
         case Op::FcvtnsVec: return "fcvtns_vec";
         case Op::FcvtnuVec: return "fcvtnu_vec";

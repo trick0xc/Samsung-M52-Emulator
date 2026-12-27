@@ -12,6 +12,7 @@
 #include "DisplayOut.hpp"
 #include "EfsOverlay.hpp"
 #include "FactoryKeys.hpp"
+#include "Glink.hpp"
 #include "HostOs.hpp"
 #include "RamDump.hpp"
 #include "Scm.hpp"
@@ -19,6 +20,7 @@
 #include "Spmi.hpp"
 #include "Types.hpp"
 #include "Uart.hpp"
+#include "Wlan.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -79,10 +81,20 @@ static void ServicePowerTap()
 static bool MainSliceHook(void* context, Types::U32 coreIndex)
 {
     if (gInterrupted || (gRunNanos && Clock::HostNanos() - gRunStart >= gRunNanos)) return false;
+    // A snapshot does not hold the disk, so its disk is only the one of that same instant. DM2Q_SNAPSHOT_EXIT=1 ends the run
+    // right after the save, before the guest writes anything more.
+    static const bool exitAfterSnapshot = std::getenv("DM2Q_SNAPSHOT_EXIT") != nullptr;
+
+    if (Snapshot::ServiceSaveRequest() && exitAfterSnapshot) return false;
     Touchscreen::Poll();
+    Spmi::PollKeys();
     ServicePowerTap();
+    Glink::ServiceApr();
     if (!HostDisplay::Capture()) return false;
     DisplayOut::Poll();
+#if defined(DM2Q_SOC_YUPIK)
+    Wlan::Poll();
+#endif
 
     return true;
 }
@@ -698,6 +710,7 @@ int main(int argc, char** argv)
             return 1;
         }
 
+        Machine::GuestIsUp();
         std::printf("restored  %s in %llu ms, %llu pages of guest RAM, %llu ns of guest time\n", gSnapshot.loadPath,
                     static_cast<unsigned long long>(Snapshot::LastLoadNanos() / 1000000ULL),
                     static_cast<unsigned long long>(Snapshot::LastInfo().ramPagesStored),

@@ -213,8 +213,10 @@ static const StorageSpec STORAGE_SPECS[] =
     { "EUSB2_PHY", SocMap::EUSB2_PHY_BASE, SocMap::EUSB2_PHY_SIZE, nullptr, 0, nullptr, 0 },
     { "EUSB2_EUD_ENABLE", SocMap::EUSB2_EUD_ENABLE_BASE, SocMap::EUSB2_EUD_ENABLE_SIZE, nullptr, 0, nullptr, 0 },
     { "EUSB2_EUD_DETECT", SocMap::EUSB2_EUD_DETECT_BASE, SocMap::EUSB2_EUD_DETECT_SIZE, nullptr, 0, nullptr, 0 },
+#if !defined(DM2Q_SOC_YUPIK)
     { "KGSL_QTB", SocMap::KGSL_QTB_BASE, SocMap::KGSL_QTB_SIZE, nullptr, 0, QTB_OVERRIDES, 3 },
     { "KGSL_QTB_DEBUG", SocMap::KGSL_QTB_DEBUG_BASE, SocMap::KGSL_QTB_DEBUG_SIZE, nullptr, 0, QTB_OVERRIDES, 3 },
+#endif
     { "QCE_BAM", SocMap::QCE_BAM_BASE, SocMap::QCE_BAM_SIZE, nullptr, 0, QCE_BAM_OVERRIDES, 9 },
     { "APSS_SEC_CFG", SocMap::APSS_SEC_CFG_BASE, SocMap::APSS_SEC_CFG_SIZE, nullptr, 0, nullptr, 0 },
     { "VSENSE_SYSTEM", SocMap::VSENSE_SYSTEM_BASE, SocMap::VSENSE_SYSTEM_SIZE, nullptr, 0, nullptr, 0 },
@@ -280,6 +282,48 @@ static FixedBlock fixedBlocks[FIXED_COUNT];
 static GdscBlock overlayGdscBlocks[OVERLAY_COUNT];
 static GdscBlock topLevelGdscBlocks[GDSC_TOP_LEVEL_COUNT];
 static bool registered;
+
+static Types::U64 AccessWidth(Types::AccessSize size);
+
+#if defined(DM2Q_SOC_YUPIK)
+// Fuses of the M52's own SM7325, read on the phone (SM-M526B, M526BXXS7CYD2) from /sys/devices/platform/soc/soc:qfprom@0. The
+// display HAL (libdisplayskuutils) takes the panel's frame rate limit from them: blank fuses mean "none", and it then refuses
+// the 120 Hz mode and never registers. The rest of the array reads as blank, as it did before.
+static constexpr Types::GuestPhys QFPROM_BASE = 0x780000ULL;
+static constexpr Types::U64 QFPROM_SIZE = 0x7000ULL;
+
+static constexpr FixedEntry QFPROM_FUSES[] =
+{
+    { 0x6020ULL, 0x2700E000ULL }, // feat_conf_m7
+    { 0x6028ULL, 0x00072000ULL }, // feat_conf_m9
+};
+
+static Types::U64 QfpromRead(void*, Types::U64 offset, Types::AccessSize size, Types::Status& status)
+{
+    const Types::U64 width = AccessWidth(size);
+    Types::U64 value = 0;
+
+    status = Types::Status::Ok;
+
+    // The nvmem driver reads fuses one byte at a time.
+    for (Types::U64 index = 0; index < width; ++index)
+    {
+        for (const FixedEntry& fuse : QFPROM_FUSES)
+        {
+            if (((offset + index) & ~3ULL) != fuse.offset) continue;
+
+            value |= ((fuse.value >> (((offset + index) & 3ULL) * 8ULL)) & 0xFFULL) << (index * 8ULL);
+        }
+    }
+
+    return value;
+}
+
+static void QfpromWrite(void*, Types::U64, Types::U64, Types::AccessSize, Types::Status& status)
+{
+    status = Types::Status::Ok;
+}
+#endif
 
 static Types::U64 AccessWidth(Types::AccessSize size)
 {
@@ -482,6 +526,12 @@ Types::Status StubRegions::RegisterAll()
 
     const Types::Status fallbackStatus = Mmio::SetFallback(StubRegions::CatchAllRead, StubRegions::CatchAllWrite);
     if (!Types::IsOk(fallbackStatus)) return fallbackStatus;
+
+#if defined(DM2Q_SOC_YUPIK)
+    const Mmio::Region qfprom = {QFPROM_BASE, QFPROM_SIZE, QfpromRead, QfpromWrite, nullptr, "QFPROM"};
+    const Types::Status qfpromStatus = Mmio::Register(qfprom);
+    if (!Types::IsOk(qfpromStatus)) return qfpromStatus;
+#endif
 
     for (Types::U32 index = 0; index < STORAGE_COUNT; ++index)
     {

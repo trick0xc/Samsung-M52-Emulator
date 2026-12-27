@@ -93,6 +93,11 @@ namespace Surface
 
     static constexpr BankConfig A740_BANK_CONFIG = { 16u, 0x6u, true };
 
+    // A GPU e o display repartem os mesmos bancos. No M52 o bit mais alto depende do tipo de memória, e quem diz é o kernel
+    // (RB_NC_MODE_CNTL); no S23 é fixo.
+    BankConfig GuestBankConfig();
+    void SetHighestBankBit(Types::U32 bit);
+
     struct Desc
     {
         Types::U64 address;
@@ -115,6 +120,7 @@ namespace Surface
         Types::Status (*write)(void* context, Types::U64 address, const void* source, Types::U64 length);
         void* context;
         const Types::U8* (*map)(void* context, Types::U64 address, Types::U64 length);
+        Types::U8* (*mapWrite)(void* context, Types::U64 address, Types::U64 length) = nullptr;
     };
 
     struct HostWindow
@@ -172,6 +178,8 @@ namespace Surface
     const char* LastError();
 
     Types::U32 BytesPerPixel(Types::U32 format);
+    // Quantas linhas de pixels tem uma fileira de macroblocos: é onde uma imagem ladrilhada pode ser cortada em faixas de bytes.
+    Types::U32 MacrotileRows(Types::U32 format);
     bool IsSupportedFormat(Types::U32 format);
     bool IsFloatFormat(Types::U32 format);
     bool IsIntegerFormat(Types::U32 format);

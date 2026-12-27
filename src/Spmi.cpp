@@ -9,7 +9,9 @@
 #include "PmicPbs.hpp"
 #include "SocMap.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <ctime>
 
 struct SpmiChannel
@@ -45,6 +47,84 @@ struct SpmiPeriphRange
     Types::U8 last;
 };
 
+#if defined(DM2Q_SOC_YUPIK)
+// Placa do M52 (SM7325). PPIDs = periféricos dos filhos de spmi@c440000 na dtb, o REVID (0x01) de cada SID
+// e os bancos de GPIO pelo ngpios que o pinctrl-spmi-gpio do kernel dá a cada compatible
+// (pmk8350 4, pm7325 10, pm8350c 9, pmr735a 4). O pmr735a@4 da dtb não está populado nesta placa: o XBL lista
+// só PMK8350, PM7325 e PM8350C, e no aparelho o pinctrl dele e os reguladores ldoe2..6 não vinculam. Os PPIDs
+// dele ficam no mapa, mas o SID 4 não tem SlaveModel, e toda transação para ele conclui com DONE|FAILURE (-EIO),
+// como o pmr735a ausente do Yupik QRD. O pmic-spmi do spmi0-04 vincula mesmo assim.
+static constexpr Types::U16 BOARD_PPIDS[] = {
+    0x0001, 0x0008, 0x0013, 0x0031, 0x0034, 0x0061, 0x0062,
+    0x0071, 0x0072, 0x0074, 0x007C, 0x007D, 0x0084, 0x0085, 0x0086, 0x009D,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3,
+    0x0101, 0x010A,
+    0x0188, 0x0189, 0x018A, 0x018B, 0x018C, 0x018D, 0x018E, 0x018F, 0x0190, 0x0191,
+    0x0201, 0x020A, 0x0247,
+    0x0288, 0x0289, 0x028A, 0x028B, 0x028C, 0x028D, 0x028E, 0x028F, 0x0290,
+    0x02E8, 0x02E9, 0x02EA, 0x02EB, 0x02EE, 0x02EF,
+    0x0401, 0x040A,
+    0x0488, 0x0489, 0x048A, 0x048B
+};
+
+static constexpr Types::U32 BOARD_PPID_COUNT = sizeof(BOARD_PPIDS) / sizeof(BOARD_PPIDS[0]);
+
+// No M52 os bancos de GPIO já estão em BOARD_PPIDS; não há faixa percorrida.
+static constexpr SpmiPeriphRange WALKED_RANGES[] = {
+    { 0x00, 0x00 }
+};
+
+static constexpr Types::U32 WALKED_RANGE_COUNT = 0;
+
+// Os nove nós qcom,spmi-sdam da dtb, todos no PMK8350 (SID 0).
+static constexpr Types::U8 SDAM_PERIPHS[] = {
+    0x71, 0x72, 0x74, 0x7C, 0x7D, 0x84, 0x85, 0x86, 0x9D
+};
+
+static constexpr Types::U32 SDAM_PERIPH_COUNT = sizeof(SDAM_PERIPHS) / sizeof(SDAM_PERIPHS[0]);
+static constexpr Types::U32 SDAM_SID = 0;
+
+struct SpmiGpioBank
+{
+    Types::U8 sid;
+    Types::U8 first;
+    Types::U8 count;
+    Types::U8 subtype;
+};
+
+// Subtipo por banco. O pinctrl-spmi-gpio do M52 dá 1 fonte de tensão ao LV (0x10) e 2 ao MV (0x11), e a dtb pede
+// power-source = 1 para o GPIO 6 do PM7325 (tecla de volume, que vincula no aparelho): o PM7325 é MV. Os demais
+// ficam LV por inferência (nenhuma config da dtb os distingue).
+static constexpr SpmiGpioBank GPIO_BANKS[] = {
+    { 0x0, 0xB0, 4, Spmi::GPIO_SUBTYPE_LV },
+    { 0x1, 0x88, 10, Spmi::GPIO_SUBTYPE_MV },
+    { 0x2, 0x88, 9, Spmi::GPIO_SUBTYPE_LV },
+    { 0x4, 0x88, 4, Spmi::GPIO_SUBTYPE_LV }
+};
+
+static constexpr Types::U32 GPIO_BANK_TABLE_COUNT = sizeof(GPIO_BANKS) / sizeof(GPIO_BANKS[0]);
+
+// APIDs medidos no aparelho: hwirq do pmic_arb em /proc/interrupts (apid nos bits 8:0).
+struct SpmiFieldApid
+{
+    Types::U16 ppid;
+    Types::U16 apid;
+};
+
+static constexpr SpmiFieldApid FIELD_APIDS[] = {
+    { 0x0013, 100 },
+    { 0x0031, 101 },
+    { 0x0062, 103 },
+    { 0x02EE, 152 }
+};
+
+static constexpr Types::U32 FIELD_APID_COUNT = sizeof(FIELD_APIDS) / sizeof(FIELD_APIDS[0]);
+
+// O catálogo de reguladores/SDAM (PmicCatalog), os núcleos de PBS (PmicPbs), o ADC por SDAM e os registros
+// avulsos abaixo são dados do SM8550; no M52 o catálogo poria tipo SDAM em 0xB0..0xB3, que são GPIOs do PMK8350.
+static constexpr bool BOARD_SM8550_PMIC_DATA = false;
+static constexpr Types::U32 TRILED_SID = 2;
+#else
 static constexpr Types::U16 BOARD_PPIDS[] = {
     0x0013, 0x0061, 0x0070, 0x0071, 0x0074, 0x0075, 0x007C, 0x007D, 0x0084,
     0x0085, 0x0090, 0x0098, 0x009A, 0x009D, 0x00B8,
@@ -76,20 +156,28 @@ static constexpr Types::U8 SDAM_PERIPHS[] = {
 };
 
 static constexpr Types::U32 SDAM_PERIPH_COUNT = sizeof(SDAM_PERIPHS) / sizeof(SDAM_PERIPHS[0]);
+static constexpr bool BOARD_SM8550_PMIC_DATA = true;
+static constexpr Types::U32 TRILED_SID = 1;
+
+#endif
+
 static constexpr Types::U32 SLAVE_MODEL_COUNT = sizeof(Spmi::SLAVE_MODELS) / sizeof(Spmi::SLAVE_MODELS[0]);
 
-static Types::U8 SlaveSubtype(Types::U32 sid)
+static const Spmi::SlaveModel* SlaveModelFor(Types::U32 sid)
 {
     for (Types::U32 index = 0; index < SLAVE_MODEL_COUNT; ++index)
     {
-        if (Spmi::SLAVE_MODELS[index].sid == sid) return Spmi::SLAVE_MODELS[index].subtype;
+        if (Spmi::SLAVE_MODELS[index].sid == sid) return &Spmi::SLAVE_MODELS[index];
     }
 
-    return 0;
+    return nullptr;
 }
 
 static SpmiState state;
 static Spmi::Config activeConfig;
+static std::bitset<Spmi::PPID_COUNT> reportedUndeclared;
+static bool versionReadReported = false;
+static Types::U32 declaredApidCount = 0;
 static Irq::Line interruptLine = Irq::INVALID_LINE;
 static std::atomic<bool> stateGuard{false};
 
@@ -108,8 +196,74 @@ static void ReleaseGuard()
     stateGuard.store(false, std::memory_order_release);
 }
 
+// Mapa de APID do árbitro v5: os APIDs medidos no aparelho ficam no número real, os PPIDs declarados da placa
+// ocupam os primeiros livres, e o resto dos 512 é preenchido periférico a periférico nos SIDs populados para que um
+// acesso a um periférico fora da dtb responda (e seja logado na primeira vez) em vez de virar -ENODEV.
+static void BuildApidMapV5Locked()
+{
+    for (Types::U32 index = 0; index < Spmi::PPID_COUNT; ++index) state.ppidApid[index] = Spmi::APID_INVALID;
+
+    for (Types::U32 index = 0; index < Spmi::MAX_CHANNELS; ++index)
+    {
+        state.apidPpid[index] = 0;
+        state.apidMap[index] = 0;
+        state.apidOwner[index] = 0;
+    }
+
+    bool used[Spmi::V5_MAX_APIDS] = {};
+
+    auto place = [&used](Types::U16 ppid, Types::U32 apid) {
+        state.apidPpid[apid] = ppid;
+        state.ppidApid[ppid] = static_cast<Types::U16>(apid);
+        state.apidMap[apid] = (static_cast<Types::U32>(ppid) << Spmi::APID_MAP_PPID_SHIFT) | Spmi::APID_MAP_IRQ_OWNER;
+        state.apidOwner[apid] = Spmi::V5_APPS_EE;
+        used[apid] = true;
+    };
+
+    Types::U32 placed = 0;
+
+#if defined(DM2Q_SOC_YUPIK)
+    for (Types::U32 index = 0; index < FIELD_APID_COUNT; ++index)
+    {
+        place(FIELD_APIDS[index].ppid, FIELD_APIDS[index].apid);
+        ++placed;
+    }
+#endif
+
+    Types::U32 next = 0;
+
+    auto placeNext = [&](Types::U16 ppid) -> bool {
+        if (state.ppidApid[ppid] != Spmi::APID_INVALID) return true;
+
+        while (next < Spmi::V5_MAX_APIDS && used[next]) ++next;
+        if (next >= Spmi::V5_MAX_APIDS) return false;
+
+        place(ppid, next);
+        ++placed;
+        return true;
+    };
+
+    for (Types::U32 index = 0; index < BOARD_PPID_COUNT; ++index) placeNext(BOARD_PPIDS[index]);
+
+    declaredApidCount = placed;
+
+    for (Types::U32 periph = 0; periph < Spmi::MAX_PERIPHS; ++periph)
+    {
+        for (Types::U32 model = 0; model < SLAVE_MODEL_COUNT; ++model)
+        {
+            if (!placeNext(Spmi::MakePpid(Spmi::SLAVE_MODELS[model].sid, periph))) return;
+        }
+    }
+}
+
 static void BuildApidMapLocked()
 {
+    if (SocMap::SPMI_ARBITER_V5)
+    {
+        BuildApidMapV5Locked();
+        return;
+    }
+
     Types::U32 apid = 0;
 
     for (Types::U32 index = 0; index < Spmi::PPID_COUNT; ++index)
@@ -288,6 +442,7 @@ static void RefreshRtcLocked(Types::U32 sid, Types::U32 periph)
 
 static bool IsAdcPeripheral(Types::U32 sid, Types::U32 periph)
 {
+    if (!BOARD_SM8550_PMIC_DATA) return false;
     if (sid != 0) return false;
 
     return periph == Spmi::ADC_SDAM0 || periph == Spmi::ADC_SDAM1;
@@ -353,14 +508,50 @@ static void AdcWriteRegisterLocked(Types::U32 sid, Types::U32 periph, Types::U8 
     regs[reg] = value;
 }
 
+#if defined(DM2Q_SOC_YUPIK)
+static Types::U16 Adc7Code(Types::U32 channelSid, Types::U8 channel)
+{
+    if (channel == Spmi::ADC7_CHAN_REF_GND) return Spmi::ADC7_CODE_REF_GND;
+    if (channel == Spmi::ADC7_CHAN_VREF_1P25) return Spmi::ADC7_CODE_VREF_1P25;
+    if (channel == Spmi::ADC7_CHAN_DIE_TEMP) return Spmi::ADC7_CODE_DIE_TEMP;
+    if (channelSid == 0 && channel == Spmi::ADC7_CHAN_XO_THERM) return Spmi::ADC7_CODE_XO_THERM;
+    if (channelSid == Spmi::ADC7_SID_PM7325 && channel == Spmi::ADC7_CHAN_VPH_PWR) return Spmi::ADC7_CODE_VPH_PWR;
+
+    return Spmi::ADC7_CODE_THERM;
+}
+
+static void Adc7ConversionLocked(Types::U32 sid, Types::U32 periph)
+{
+    Types::U8* regs = state.pmicRegs[sid][periph];
+    const Types::U32 channelSid = (regs[Spmi::ADC7_CFG_SID] >> Spmi::ADC7_CFG_SID_SHIFT) & Spmi::ADC7_CFG_SID_MASK;
+    const Types::U16 code = Adc7Code(channelSid, regs[Spmi::ADC7_CFG_CHAN]);
+
+    regs[Spmi::ADC7_DATA0] = static_cast<Types::U8>(code & 0xFFu);
+    regs[Spmi::ADC7_DATA1] = static_cast<Types::U8>(code >> 8);
+    regs[Spmi::ADC7_STATUS1] = Spmi::ADC7_STATUS1_EOC;
+    regs[Spmi::ADC7_CONV_REQ] = 0;
+
+    RaisePeriphIrqLocked(sid, periph, Spmi::ADC7_IRQ_EOC);
+}
+#endif
+
 static void PeriphWriteRegisterLocked(Types::U32 sid, Types::U32 periph, Types::U8 reg, Types::U8 value)
 {
     if (sid >= Spmi::MAX_SLAVES || periph >= Spmi::MAX_PERIPHS) return;
 
     Types::U8* regs = state.pmicRegs[sid][periph];
 
-    if (PmicPbs::Write(sid, periph, reg, value)) return;
-    if (PmicCatalog::Write(sid, periph, reg, value, regs)) return;
+    if (BOARD_SM8550_PMIC_DATA && PmicPbs::Write(sid, periph, reg, value)) return;
+    if (BOARD_SM8550_PMIC_DATA && PmicCatalog::Write(sid, periph, reg, value, regs)) return;
+
+#if defined(DM2Q_SOC_YUPIK)
+    if (sid == 0 && periph == Spmi::ADC7_PERIPH && reg == Spmi::ADC7_CONV_REQ)
+    {
+        if ((value & Spmi::ADC7_CONV_REQ_START) != 0) Adc7ConversionLocked(sid, periph);
+
+        return;
+    }
+#endif
 
     if (IsAdcPeripheral(sid, periph) && reg >= Spmi::ADC_HS)
     {
@@ -392,11 +583,44 @@ static void PeriphWriteRegisterLocked(Types::U32 sid, Types::U32 periph, Types::
     regs[reg] = value;
 }
 
+// A key of the phone. The guest runs slower than the host, and a quick click would be over before its interrupt handler asks
+// for the level: the key stays down until the guest has read the peripheral, and then as long as a finger stays on it.
+struct Key
+{
+    Types::U32 sid;
+    Types::U32 periph;
+    Types::U32 irq;
+    bool activeLow;
+    bool down;
+    Types::U64 seenNanos;
+    Types::U64 pressedHostNanos;
+    std::atomic<bool> released;
+};
+
+static constexpr Types::U64 KEY_HOLD_NANOS = 80000000;
+static constexpr Types::U64 KEY_PATIENCE_NANOS = 5000000000;
+
+static Key keys[] =
+{
+    { Spmi::PON_SID, Spmi::PON_PERIPH, Spmi::PON_KPDPWR_IRQ, false, false, 0, 0, { false } },
+    { Spmi::PON_SID, Spmi::PON_PERIPH, Spmi::PON_RESIN_IRQ, false, false, 0, 0, { false } },
+    { Spmi::VOLUME_UP_SID, Spmi::VOLUME_UP_PERIPH, Spmi::GPIO_INPUT_IRQ, true, false, 0, 0, { false } }
+};
+
+static void NoteKeyReadLocked(Types::U32 sid, Types::U32 periph)
+{
+    for (Key& key : keys)
+    {
+        if (key.down && key.seenNanos == 0 && key.sid == sid && key.periph == periph) key.seenNanos = std::max<Types::U64>(Clock::GuestNanos(), 1u);
+    }
+}
+
 static void GatherReadLocked(Types::U32 sid, Types::U32 periph, Types::U32 regAddr, Types::U32 byteCount,
                              Types::U32& rdata0, Types::U32& rdata1)
 {
     rdata0 = 0;
     rdata1 = 0;
+    NoteKeyReadLocked(sid, periph);
 
     if (sid >= Spmi::MAX_SLAVES || periph >= Spmi::MAX_PERIPHS) return;
 
@@ -407,7 +631,7 @@ static void GatherReadLocked(Types::U32 sid, Types::U32 periph, Types::U32 regAd
         const Types::U8 reg = static_cast<Types::U8>((regAddr + index) & 0xFFu);
         Types::U8 value = state.pmicRegs[sid][periph][reg];
 
-        PmicPbs::Read(sid, periph, reg, value);
+        if (BOARD_SM8550_PMIC_DATA) PmicPbs::Read(sid, periph, reg, value);
 
         if (index < 4) rdata0 |= static_cast<Types::U32>(value) << (index * 8);
         else rdata1 |= static_cast<Types::U32>(value) << ((index - 4) * 8);
@@ -508,13 +732,30 @@ static void InitPmicDefaultsLocked()
             state.pmicRegs[sid][periph][0x03] = 0x00;
         }
 
-        state.pmicRegs[sid][Spmi::REVID_PERIPH][0x01] = 0x00;
-        state.pmicRegs[sid][Spmi::REVID_PERIPH][0x02] = 0x01;
-        state.pmicRegs[sid][Spmi::REVID_PERIPH][0x03] = 0x02;
+        const Spmi::SlaveModel* model = SlaveModelFor(sid);
+
+        state.pmicRegs[sid][Spmi::REVID_PERIPH][Spmi::REVID_REV2] = 0x00;
+        state.pmicRegs[sid][Spmi::REVID_PERIPH][Spmi::REVID_REV3_MINOR] = model != nullptr ? model->minor : 0x01;
+        state.pmicRegs[sid][Spmi::REVID_PERIPH][Spmi::REVID_REV4_MAJOR] = model != nullptr ? model->major : 0x02;
         state.pmicRegs[sid][Spmi::REVID_PERIPH][0x04] = Spmi::PMIC_TYPE_VALUE;
-        state.pmicRegs[sid][Spmi::REVID_PERIPH][Spmi::REVID_SUBTYPE] = SlaveSubtype(sid);
+        state.pmicRegs[sid][Spmi::REVID_PERIPH][Spmi::REVID_SUBTYPE] = model != nullptr ? model->subtype : 0x00;
         state.pmicRegs[sid][Spmi::REVID_PERIPH][Spmi::REVID_SLAVE_COUNT] = Spmi::PMIC_SLAVES_PER_DEVICE;
 
+#if defined(DM2Q_SOC_YUPIK)
+        for (Types::U32 table = 0; table < GPIO_BANK_TABLE_COUNT; ++table)
+        {
+            if (GPIO_BANKS[table].sid != sid) continue;
+
+            for (Types::U32 bank = 0; bank < GPIO_BANKS[table].count; ++bank)
+            {
+                Types::U8* gpio = state.pmicRegs[sid][GPIO_BANKS[table].first + bank];
+
+                gpio[0x04] = Spmi::GPIO_TYPE_VALUE;
+                gpio[0x05] = GPIO_BANKS[table].subtype;
+                gpio[Spmi::GPIO_STATUS] = Spmi::GPIO_STATUS_VAL;
+            }
+        }
+#else
         for (Types::U32 bank = 0; bank < Spmi::GPIO_BANK_COUNT; ++bank)
         {
             const Types::U32 low = Spmi::GPIO_BANK_BASE_LOW + bank;
@@ -527,18 +768,34 @@ static void InitPmicDefaultsLocked()
             state.pmicRegs[sid][high][0x05] = Spmi::GPIO_SUBTYPE_VALUE;
             state.pmicRegs[sid][high][Spmi::GPIO_STATUS] = Spmi::GPIO_STATUS_VAL;
         }
+#endif
 
         state.pmicRegs[sid][0x0A][0x04] = 0x09;
         state.pmicRegs[sid][0x0A][0x05] = 0x09;
         state.pmicRegs[sid][0x0A][0x01] = 0x01;
-        state.pmicRegs[sid][0x24][0x04] = 0x09;
-        state.pmicRegs[sid][0x24][0x05] = 0x09;
-        state.pmicRegs[sid][0x24][0x01] = 0x01;
-        state.pmicRegs[sid][0x0C][0x04] = 0x09;
-        state.pmicRegs[sid][0x0C][0x05] = 0xC0;
+
+        if (BOARD_SM8550_PMIC_DATA)
+        {
+            state.pmicRegs[sid][0x24][0x04] = 0x09;
+            state.pmicRegs[sid][0x24][0x05] = 0x09;
+            state.pmicRegs[sid][0x24][0x01] = 0x01;
+            state.pmicRegs[sid][0x0C][0x04] = 0x09;
+            state.pmicRegs[sid][0x0C][0x05] = 0xC0;
+        }
 
         state.pmicRegs[sid][Spmi::RTC_PERIPH][Spmi::RTC_CTRL] = Spmi::RTC_ENABLE;
 
+#if defined(DM2Q_SOC_YUPIK)
+        // SDAMs só no PMK8350. 0x726D (off_reason) e 0x726E (fault_reason) ficam 0: a probe do SDAM da Samsung dá
+        // panic("PMIC FAULT occured") se off_reason == 0x40 com fault_reason 1 ou 4; zero é o boot limpo.
+        if (sid == SDAM_SID)
+        {
+            for (Types::U32 index = 0; index < SDAM_PERIPH_COUNT; ++index)
+            {
+                state.pmicRegs[sid][SDAM_PERIPHS[index]][Spmi::SDAM_REG_SIZE] = Spmi::SDAM_SIZE_BLOCKS;
+            }
+        }
+#else
         for (Types::U32 index = 0; index < SDAM_PERIPH_COUNT; ++index)
         {
             Types::U8* sdam = state.pmicRegs[sid][SDAM_PERIPHS[index]];
@@ -546,12 +803,16 @@ static void InitPmicDefaultsLocked()
             sdam[Spmi::SDAM_REG_SIZE] = Spmi::SDAM_SIZE_BLOCKS;
             sdam[Spmi::SDAM_REG_PUSH_PTR] = Spmi::SDAM_FIFO_DATA_START;
         }
+#endif
 
-        state.pmicRegs[sid][Spmi::ADC_SDAM0][Spmi::ADC_HS] = Spmi::ADC_HS_READY;
-        state.pmicRegs[sid][Spmi::ADC_SDAM1][Spmi::ADC_HS] = Spmi::ADC_HS_READY;
+        if (BOARD_SM8550_PMIC_DATA)
+        {
+            state.pmicRegs[sid][Spmi::ADC_SDAM0][Spmi::ADC_HS] = Spmi::ADC_HS_READY;
+            state.pmicRegs[sid][Spmi::ADC_SDAM1][Spmi::ADC_HS] = Spmi::ADC_HS_READY;
 
-        state.pmicRegs[sid][0x09][0x04] = 0x09;
-        state.pmicRegs[sid][0x09][0x05] = 0x01;
+            state.pmicRegs[sid][0x09][0x04] = 0x09;
+            state.pmicRegs[sid][0x09][0x05] = 0x01;
+        }
     }
 
     state.pmicRegs[Spmi::PON_SID][Spmi::PON_PERIPH][Spmi::PERIPH_TYPE] = Spmi::PON_TYPE_VALUE;
@@ -561,15 +822,16 @@ static void InitPmicDefaultsLocked()
     state.pmicRegs[Spmi::PON_SID][Spmi::PON_PBS_PERIPH][Spmi::PERIPH_SUBTYPE] = Spmi::PON_SUBTYPE_GEN3_PBS;
     state.pmicRegs[Spmi::PON_SID][Spmi::PON_PBS_PERIPH][Spmi::PON_PBS_SEQUENCE_STATUS] = Spmi::PON_SEQUENCE_COMPLETE;
 
-    state.pmicRegs[7][0xFD][0x08] = 0x80;
+    if (BOARD_SM8550_PMIC_DATA) state.pmicRegs[7][0xFD][0x08] = 0x80;
 
-    state.pmicRegs[1][0xEF][0x04] = 0x19;
-    state.pmicRegs[1][0xEF][0x05] = 0x02;
-    state.pmicRegs[1][0xEF][Spmi::PERIPH_DIG_MINOR] = Spmi::TRILED_DIG_MINOR;
-    state.pmicRegs[1][0xEF][Spmi::PERIPH_DIG_MAJOR] = Spmi::TRILED_DIG_MAJOR;
+    state.pmicRegs[TRILED_SID][0xEF][0x04] = 0x19;
+    state.pmicRegs[TRILED_SID][0xEF][0x05] = 0x02;
+    state.pmicRegs[TRILED_SID][0xEF][Spmi::PERIPH_DIG_MINOR] = Spmi::TRILED_DIG_MINOR;
+    state.pmicRegs[TRILED_SID][0xEF][Spmi::PERIPH_DIG_MAJOR] = Spmi::TRILED_DIG_MAJOR;
 
     for (Types::U32 sid = 0; sid < Spmi::MAX_SLAVES; ++sid)
     {
+        if (!BOARD_SM8550_PMIC_DATA) break;
         if (!Spmi::SlaveIsPopulated(sid)) continue;
 
         for (Types::U32 periph = 0; periph < Spmi::MAX_PERIPHS; ++periph)
@@ -825,6 +1087,265 @@ static void WriteLocked(Types::U64 offset, Types::U32 value)
     LOG_DEBUG(Log::Category::Device, "spmi: unmodelled write @ 0x%llx = 0x%x", static_cast<unsigned long long>(offset), value);
 }
 
+enum class SpmiV5Window : Types::U32
+{
+    Core,
+    Chnls,
+    Obsrvr,
+    Intr,
+    Cnfg
+};
+
+static const char* V5WindowName(SpmiV5Window window)
+{
+    switch (window)
+    {
+        case SpmiV5Window::Core: return "core";
+        case SpmiV5Window::Chnls: return "chnls";
+        case SpmiV5Window::Obsrvr: return "obsrvr";
+        case SpmiV5Window::Intr: return "intr";
+        case SpmiV5Window::Cnfg: return "cnfg";
+    }
+
+    return "?";
+}
+
+static void ReportUndeclaredLocked(Types::U32 apid, Types::U32 cmd, const char* direction)
+{
+    const Types::U16 ppid = Spmi::ApidToPpid(apid);
+    const Types::U32 sid = (ppid >> 8) & 0xFu;
+    const Types::U32 periph = ppid & 0xFFu;
+
+    if (Spmi::PeripheralIsDeclared(sid, periph) || reportedUndeclared.test(ppid)) return;
+
+    reportedUndeclared.set(ppid);
+
+    LOG_INFO(Log::Category::Device, "spmi: v5 first %s of undeclared peripheral sid %u periph 0x%02x reg 0x%02x (apid %u)",
+             direction, sid, periph, (cmd >> Spmi::CMD_ADDR_SHIFT) & 0xFFu, apid);
+}
+
+// Um SID sem SlaveModel está no mapa de APID (a dtb o declara), mas não existe na placa: não responde no barramento.
+static bool SlaveAnswersLocked(Types::U32 apid)
+{
+    const Types::U32 sid = (Spmi::ApidToPpid(apid) >> 8) & 0xFu;
+
+    if (SlaveModelFor(sid) != nullptr) return true;
+
+    static std::bitset<Spmi::MAX_SLAVES> reported;
+
+    if (!reported.test(sid))
+    {
+        reported.set(sid);
+        LOG_INFO(Log::Category::Device, "spmi: v5 sid %u is not on this board; its transactions end with DONE|FAILURE", sid);
+    }
+
+    return false;
+}
+
+static Types::U64 ReadV5Locked(SpmiV5Window window, Types::U64 offset)
+{
+    switch (window)
+    {
+        case SpmiV5Window::Core:
+            if (offset == Spmi::V5_CORE_VERSION)
+            {
+                if (!versionReadReported)
+                {
+                    versionReadReported = true;
+                    LOG_INFO(Log::Category::Device, "spmi: v5 version register read -> 0x%08x", state.version);
+                }
+
+                return state.version;
+            }
+
+            if (offset >= Spmi::V5_CORE_APID_MAP && offset < Spmi::V5_CORE_APID_MAP + Spmi::V5_MAX_APIDS * 4ull)
+                return state.apidMap[(offset - Spmi::V5_CORE_APID_MAP) / 4ull];
+
+            break;
+
+        case SpmiV5Window::Cnfg:
+            if (offset >= Spmi::V5_CNFG_OWNER && offset < Spmi::V5_CNFG_OWNER + Spmi::V5_MAX_APIDS * 4ull)
+                return state.apidOwner[(offset - Spmi::V5_CNFG_OWNER) / 4ull] & Spmi::V5_OWNER_MASK;
+
+            break;
+
+        case SpmiV5Window::Chnls:
+        {
+            const Types::U64 apid = offset / Spmi::V5_CHNL_STRIDE;
+            const Types::U64 reg = offset % Spmi::V5_CHNL_STRIDE;
+
+            if (apid >= Spmi::V5_MAX_APIDS) break;
+            if (reg == Spmi::CHNL_CMD) return state.channels[apid].cmd;
+            if (reg == Spmi::CHNL_STATUS) return state.channels[apid].status;
+            if (reg == Spmi::CHNL_WDATA0) return state.channels[apid].wdata[0];
+            if (reg == Spmi::CHNL_WDATA1) return state.channels[apid].wdata[1];
+            if (reg == Spmi::CHNL_RDATA0) return state.channels[apid].rdata[0];
+            if (reg == Spmi::CHNL_RDATA1) return state.channels[apid].rdata[1];
+            if (reg == Spmi::PIC_ACC_ENABLE) return state.picAccEnable[apid];
+            if (reg == Spmi::PIC_IRQ_STATUS) return state.picIrqStatus[apid];
+
+            break;
+        }
+
+        case SpmiV5Window::Obsrvr:
+        {
+            const Types::U64 executionEnvironment = offset / Spmi::V5_OBSRVR_EE_STRIDE;
+            const Types::U64 apid = (offset % Spmi::V5_OBSRVR_EE_STRIDE) / Spmi::V5_OBSRVR_APID_STRIDE;
+            const Types::U64 reg = offset % Spmi::V5_OBSRVR_APID_STRIDE;
+
+            if (executionEnvironment != Spmi::V5_APPS_EE || apid >= Spmi::V5_MAX_APIDS) break;
+            if (reg == Spmi::CHNL_CMD) return state.channels[apid].cmd;
+            if (reg == Spmi::CHNL_STATUS) return state.channels[apid].status;
+            if (reg == Spmi::CHNL_RDATA0) return state.channels[apid].rdata[0];
+            if (reg == Spmi::CHNL_RDATA1) return state.channels[apid].rdata[1];
+
+            break;
+        }
+
+        case SpmiV5Window::Intr:
+        {
+            const Types::U64 executionEnvironment = offset / Spmi::V5_INTR_EE_STRIDE;
+            const Types::U64 word = (offset % Spmi::V5_INTR_EE_STRIDE) / 4ull;
+
+            if (executionEnvironment != Spmi::V5_APPS_EE || word >= Spmi::V5_MAX_APIDS / 32u) break;
+
+            return state.ownerAccStatus[word];
+        }
+    }
+
+    LOG_DEBUG(Log::Category::Device, "spmi: v5 unmodelled read %s+0x%llx", V5WindowName(window), static_cast<unsigned long long>(offset));
+
+    return 0;
+}
+
+static void WriteV5Locked(SpmiV5Window window, Types::U64 offset, Types::U32 value)
+{
+    if (window == SpmiV5Window::Chnls)
+    {
+        const Types::U64 apid = offset / Spmi::V5_CHNL_STRIDE;
+        const Types::U64 reg = offset % Spmi::V5_CHNL_STRIDE;
+
+        if (apid < Spmi::V5_MAX_APIDS)
+        {
+            SpmiChannel& channel = state.channels[apid];
+
+            if (reg == Spmi::CHNL_CMD)
+            {
+                const Types::U32 opcode = (value >> Spmi::CMD_OPCODE_SHIFT) & Spmi::CMD_OPCODE_MASK;
+
+                channel.cmd = value;
+                ReportUndeclaredLocked(static_cast<Types::U32>(apid), value, "write");
+
+                if (!SlaveAnswersLocked(static_cast<Types::U32>(apid)))
+                {
+                    channel.status = Spmi::V5_ABSENT_SLAVE_STATUS;
+                    return;
+                }
+
+                if (opcode == Spmi::OP_WRITE || opcode == Spmi::OP_EXT_WRITEL || opcode == Spmi::OP_EXT_WRITE ||
+                    opcode == Spmi::OP_ZERO_WRITE)
+                {
+                    PmicWriteV7Locked(static_cast<Types::U32>(apid), value, channel.wdata[0], channel.wdata[1]);
+                }
+
+                channel.status = Spmi::STATUS_DONE;
+                return;
+            }
+
+            if (reg == Spmi::CHNL_WDATA0)
+            {
+                channel.wdata[0] = value;
+                return;
+            }
+
+            if (reg == Spmi::CHNL_WDATA1)
+            {
+                channel.wdata[1] = value;
+                return;
+            }
+
+            if (reg == Spmi::PIC_ACC_ENABLE)
+            {
+                state.picAccEnable[apid] = value;
+                UpdateInterruptLocked();
+                return;
+            }
+
+            if (reg == Spmi::PIC_IRQ_CLEAR)
+            {
+                state.picIrqStatus[apid] &= ~value;
+
+                if (state.picIrqStatus[apid] == 0) state.ownerAccStatus[apid / 32] &= ~(1u << (apid % 32));
+
+                UpdateInterruptLocked();
+                return;
+            }
+        }
+    }
+
+    if (window == SpmiV5Window::Obsrvr)
+    {
+        const Types::U64 executionEnvironment = offset / Spmi::V5_OBSRVR_EE_STRIDE;
+        const Types::U64 apid = (offset % Spmi::V5_OBSRVR_EE_STRIDE) / Spmi::V5_OBSRVR_APID_STRIDE;
+        const Types::U64 reg = offset % Spmi::V5_OBSRVR_APID_STRIDE;
+
+        if (executionEnvironment == Spmi::V5_APPS_EE && apid < Spmi::V5_MAX_APIDS && reg == Spmi::CHNL_CMD)
+        {
+            SpmiChannel& channel = state.channels[apid];
+            const Types::U32 opcode = (value >> Spmi::CMD_OPCODE_SHIFT) & Spmi::CMD_OPCODE_MASK;
+
+            channel.cmd = value;
+            ReportUndeclaredLocked(static_cast<Types::U32>(apid), value, "read");
+
+            if (!SlaveAnswersLocked(static_cast<Types::U32>(apid)))
+            {
+                channel.rdata[0] = 0;
+                channel.rdata[1] = 0;
+                channel.status = Spmi::V5_ABSENT_SLAVE_STATUS;
+                return;
+            }
+
+            if (opcode == Spmi::OP_READ || opcode == Spmi::OP_EXT_READL || opcode == Spmi::OP_EXT_READ)
+            {
+                PmicReadV7Locked(static_cast<Types::U32>(apid), value, channel.rdata[0], channel.rdata[1]);
+            }
+
+            channel.status = Spmi::STATUS_DONE;
+            return;
+        }
+    }
+
+    LOG_DEBUG(Log::Category::Device, "spmi: v5 unmodelled write %s+0x%llx = 0x%x", V5WindowName(window),
+              static_cast<unsigned long long>(offset), value);
+}
+
+static SpmiV5Window v5Windows[] = { SpmiV5Window::Core, SpmiV5Window::Chnls, SpmiV5Window::Obsrvr, SpmiV5Window::Intr,
+                                    SpmiV5Window::Cnfg };
+
+static Types::U64 MmioReadV5(void* context, Types::U64 offset, Types::AccessSize size, Types::Status& status)
+{
+    status = Types::Status::Ok;
+
+    const SpmiV5Window window = *static_cast<const SpmiV5Window*>(context);
+
+    AcquireGuard();
+    const Types::U64 value = ReadV5Locked(window, offset & ~static_cast<Types::U64>(3));
+    ReleaseGuard();
+
+    return value;
+}
+
+static void MmioWriteV5(void* context, Types::U64 offset, Types::U64 value, Types::AccessSize size, Types::Status& status)
+{
+    status = Types::Status::Ok;
+
+    const SpmiV5Window window = *static_cast<const SpmiV5Window*>(context);
+
+    AcquireGuard();
+    WriteV5Locked(window, offset & ~static_cast<Types::U64>(3), static_cast<Types::U32>(value & 0xFFFFFFFFull));
+    ReleaseGuard();
+}
+
 static Types::U64 MmioRead(void* context, Types::U64 offset, Types::AccessSize size, Types::Status& status)
 {
     return Spmi::Read(offset, size, status);
@@ -864,7 +1385,49 @@ Types::Status Spmi::Initialise(const Spmi::Config& config)
 
     Spmi::Reset();
 
-    if (config.registerMmio)
+    if (config.registerMmio && SocMap::SPMI_ARBITER_V5)
+    {
+        struct V5Region
+        {
+            Types::GuestPhys base;
+            Types::U64 size;
+            const char* name;
+        };
+
+#if defined(DM2Q_SOC_YUPIK)
+        const V5Region regions[] = {
+            { config.base, config.size, "spmi-core" },
+            { SocMap::SPMI_CHNLS_BASE, SocMap::SPMI_CHNLS_SIZE, "spmi-chnls" },
+            { SocMap::SPMI_OBSRVR_BASE, SocMap::SPMI_OBSRVR_SIZE, "spmi-obsrvr" },
+            { SocMap::SPMI_INTR_BASE, SocMap::SPMI_INTR_SIZE, "spmi-intr" },
+            { SocMap::SPMI_CNFG_BASE, SocMap::SPMI_CNFG_SIZE, "spmi-cnfg" },
+        };
+#else
+        const V5Region regions[] = {
+            { config.base, config.size, "spmi-core" },
+        };
+#endif
+
+        for (Types::U32 index = 0; index < sizeof(regions) / sizeof(regions[0]); ++index)
+        {
+            Mmio::Region region;
+            region.base = regions[index].base;
+            region.size = regions[index].size;
+            region.read = MmioReadV5;
+            region.write = MmioWriteV5;
+            region.context = &v5Windows[index];
+            region.name = regions[index].name;
+
+            const Types::Status status = Mmio::Register(region);
+            if (!Types::IsOk(status))
+            {
+                LOG_ERROR(Log::Category::Device, "spmi: mmio registration of %s failed (%s)", regions[index].name,
+                          Types::StatusName(status));
+                return status;
+            }
+        }
+    }
+    else if (config.registerMmio)
     {
         Mmio::Region region;
         region.base = config.base;
@@ -882,8 +1445,24 @@ Types::Status Spmi::Initialise(const Spmi::Config& config)
         }
     }
 
-    LOG_INFO(Log::Category::Device, "spmi: pmic arbiter v7 at 0x%llx irq %u", static_cast<unsigned long long>(config.base),
-             config.interruptId);
+    if (SocMap::SPMI_ARBITER_V5)
+    {
+        LOG_INFO(Log::Category::Device,
+                 "spmi: pmic arbiter v5 (version 0x%08x) core 0x%llx irq %u; %u apids for the board's peripherals "
+                 "(%u measured on the device keep their number), the rest of the %u filled per peripheral",
+                 state.version, static_cast<unsigned long long>(config.base), config.interruptId, declaredApidCount,
+#if defined(DM2Q_SOC_YUPIK)
+                 FIELD_APID_COUNT,
+#else
+                 0u,
+#endif
+                 Spmi::V5_MAX_APIDS);
+    }
+    else
+    {
+        LOG_INFO(Log::Category::Device, "spmi: pmic arbiter v7 at 0x%llx irq %u", static_cast<unsigned long long>(config.base),
+                 config.interruptId);
+    }
 
     return Types::Status::Ok;
 }
@@ -914,7 +1493,11 @@ void Spmi::Reset()
 {
     AcquireGuard();
 
+#if defined(DM2Q_SOC_YUPIK)
+    state.version = Spmi::VERSION_V5_YUPIK;
+#else
     state.version = Spmi::VERSION_V7;
+#endif
     state.features = Spmi::MAX_CHANNELS;
     state.features1 = 0;
 
@@ -1056,22 +1639,60 @@ bool Spmi::LowerPeripheralInterrupt(Types::U32 sid, Types::U32 periph, Types::U3
     return true;
 }
 
+static void PressKey(Key& key, bool pressed)
+{
+    if (!pressed)
+    {
+        key.released.store(true, std::memory_order_release);
+        return;
+    }
+
+    AcquireGuard();
+    key.down = true;
+    key.seenNanos = 0;
+    key.pressedHostNanos = Clock::HostNanos();
+    key.released.store(false, std::memory_order_release);
+    ReleaseGuard();
+
+    if (key.activeLow) Spmi::LowerPeripheralInterrupt(key.sid, key.periph, key.irq);
+    else Spmi::RaisePeripheralInterrupt(key.sid, key.periph, key.irq);
+}
+
+void Spmi::PollKeys()
+{
+    for (Key& key : keys)
+    {
+        if (!key.released.load(std::memory_order_acquire)) continue;
+
+        AcquireGuard();
+
+        const bool held = key.seenNanos != 0 ? Clock::GuestNanos() - key.seenNanos < KEY_HOLD_NANOS : Clock::HostNanos() - key.pressedHostNanos < KEY_PATIENCE_NANOS;
+        const bool letGo = key.down && !held;
+
+        if (letGo) key.down = false;
+        if (!key.down) key.released.store(false, std::memory_order_release);
+        ReleaseGuard();
+
+        if (!letGo) continue;
+
+        if (key.activeLow) Spmi::RaisePeripheralInterrupt(key.sid, key.periph, key.irq);
+        else Spmi::LowerPeripheralInterrupt(key.sid, key.periph, key.irq);
+    }
+}
+
 void Spmi::SetPowerKey(bool pressed)
 {
-    if (pressed) Spmi::RaisePeripheralInterrupt(Spmi::PON_SID, Spmi::PON_PERIPH, Spmi::PON_KPDPWR_IRQ);
-    else Spmi::LowerPeripheralInterrupt(Spmi::PON_SID, Spmi::PON_PERIPH, Spmi::PON_KPDPWR_IRQ);
+    PressKey(keys[0], pressed);
 }
 
 void Spmi::SetVolumeDownKey(bool pressed)
 {
-    if (pressed) Spmi::RaisePeripheralInterrupt(Spmi::PON_SID, Spmi::PON_PERIPH, Spmi::PON_RESIN_IRQ);
-    else Spmi::LowerPeripheralInterrupt(Spmi::PON_SID, Spmi::PON_PERIPH, Spmi::PON_RESIN_IRQ);
+    PressKey(keys[1], pressed);
 }
 
 void Spmi::SetVolumeUpKey(bool pressed)
 {
-    if (pressed) Spmi::LowerPeripheralInterrupt(Spmi::VOLUME_UP_SID, Spmi::VOLUME_UP_PERIPH, Spmi::GPIO_INPUT_IRQ);
-    else Spmi::RaisePeripheralInterrupt(Spmi::VOLUME_UP_SID, Spmi::VOLUME_UP_PERIPH, Spmi::GPIO_INPUT_IRQ);
+    PressKey(keys[2], pressed);
 }
 
 Types::U32 Spmi::AccumulatorEnable(Types::U32 apid)
@@ -1097,6 +1718,10 @@ Types::U32 Spmi::OwnerAccumulator(Types::U32 word)
 
 bool Spmi::SlaveIsPopulated(Types::U32 sid)
 {
+#if defined(DM2Q_SOC_YUPIK)
+    return SlaveModelFor(sid) != nullptr;
+#endif
+
     for (Types::U32 index = 0; index < BOARD_PPID_COUNT; ++index)
     {
         if (static_cast<Types::U32>(BOARD_PPIDS[index] >> 8) == sid) return true;
@@ -1183,7 +1808,7 @@ bool Spmi::RestoreState(const Spmi::SavedState& saved)
 
     activeConfig.rtcEpochSeconds = saved.rtcEpochSeconds;
 
-    if (activeConfig.rtcEpochSeconds > Spmi::RTC_POWER_ON_EPOCH) activeConfig.rtcEpochSeconds -= Spmi::RTC_POWER_ON_EPOCH;
+    if (Spmi::RTC_POWER_ON_EPOCH != 0 && activeConfig.rtcEpochSeconds > Spmi::RTC_POWER_ON_EPOCH) activeConfig.rtcEpochSeconds -= Spmi::RTC_POWER_ON_EPOCH;
 
     state.version = saved.version;
     state.features = saved.features;

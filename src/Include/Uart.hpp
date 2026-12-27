@@ -2,12 +2,14 @@
 
 #include "Types.hpp"
 #include "Irq.hpp"
+#include "SocMap.hpp"
 
 namespace Uart
 {
-    static constexpr Types::GuestPhys SM8550_UART0_BASE = 0x00A9C000ull;
+    // The board's debug console (SocMap, per DM2Q_SOC); the interrupt is an SPI number.
+    static constexpr Types::GuestPhys UART0_BASE = SocMap::UART0_GENI_BASE;
     static constexpr Types::U64 REGION_SIZE = 0x4000ull;
-    static constexpr Types::U32 SM8550_UART0_INTERRUPT = 579;
+    static constexpr Types::U32 UART0_INTERRUPT = static_cast<Types::U32>(SocMap::UART0_GENI_IRQ);
 
     static constexpr Types::U32 TX_FIFO_DEPTH_WORDS = 16;
     static constexpr Types::U32 RX_FIFO_DEPTH_WORDS = 16;

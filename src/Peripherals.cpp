@@ -112,8 +112,50 @@ static const Types::U32 IPCC_KNOWN_IDS[Peripherals::IPCC_KNOWN_ID_COUNT] =
     0x00100000u,
     0x00100001u,
     0x00170000u,
+    0x00180000u,
+    0x00180002u,
 };
 
+#if defined(DM2Q_SOC_YUPIK)
+// The M52's RPMh resources: the union of the names its AOP firmware (aop.mbn, BL_ M526BXXS7CYD2)
+// carries, the qcom,resource-name properties of its devicetree, and the resource names in its kernel
+// Image. A missing name fails the probe that asks for it. An extra name is not free either: the AOP
+// only publishes the rails of the PMICs the board has, and the M52 has no PMR735A (the XBL lists
+// PMK8350, PM7325 and PM8350C; on the device its pinctrl and the rpmh-regulator-ldoe2..6 devices stay
+// unbound). Its "e" rails (ldoe1..7, smpe1..3), present in aop.mbn, are left out so the same
+// regulators fail to bind here. Addresses and aux data are synthesised as for kalama.
+static const char* const CMD_DB_BCM_NODES[] =
+{
+    "ACV", "CE0", "CN0", "CN1", "CN2", "CO0", "CO1", "CO2", "CO3",
+    "DS1", "HK0", "IP0", "LP1", "LP2", "MC0", "MC1", "MC2", "MM0",
+    "MM1", "MM2", "MM3", "MM4", "MM5", "PKA0", "QUP0", "QUP1", "QUP2",
+    "SH0", "SH1", "SH2", "SH3", "SH4", "SH5", "SH6", "SH7",
+    "SN0", "SN1", "SN2", "SN3", "SN4", "SN5", "SN6", "SN7",
+    "SN8", "SN9", "SN10", "SN11", "SN12", "SN14",
+    // CO2, HK0 and PKA0 sit in aop.mbn's BCM table (0x1df08, 0x1e010, 0x1dff8) and were missed by the
+    // first extraction; clk-rpmh's yupik_rpmh_clocks asks for PKA0 and HK0 (pka/hwkm) and fails the whole
+    // probe without them ("missing RPMh resource address for PKA0"), which leaves the GCC without its XO.
+};
+
+static const char* const CMD_DB_ARC_NODES[] =
+{
+    "cx.lvl", "ddr.lvl", "ebi.lvl", "gfx.lvl", "lcx.lvl", "lmx.lvl",
+    "mmcx.lvl", "mss.lvl", "mx.lvl", "mxc.lvl", "qphy.lvl", "xo.lvl",
+};
+
+static const char* const CMD_DB_VRM_NODES[] =
+{
+    "bobc1", "divclka1", "ldob1", "ldob2", "ldob3", "ldob4", "ldob5", "ldob6",
+    "ldob7", "ldob8", "ldob9", "ldob10", "ldob11", "ldob12", "ldob13", "ldob14",
+    "ldob15", "ldob16", "ldob17", "ldob18", "ldob19", "ldoc1", "ldoc2", "ldoc3",
+    "ldoc4", "ldoc5", "ldoc6", "ldoc7", "ldoc8", "ldoc9", "ldoc10", "ldoc11",
+    "ldoc12", "ldoc13", "ldod1", "lnbclka1", "lnbclka2", "lnbclka3", "rfclka1", "rfclka2", "rfclka3",
+    "rfclka4", "rfclka5", "rfclkd3", "rfclkd4", "smpb1", "smpb2", "smpb3", "smpb4",
+    "smpb5", "smpb6", "smpb7", "smpb8", "smpc1", "smpc2", "smpc3", "smpc4",
+    "smpc5", "smpc6", "smpc7", "smpc8", "smpc9", "smpc10", "vrm.aoss", "vrm.cx", "vrm.ebi", "vrm.gfx", "vrm.lcx", "vrm.lmx", "vrm.mss",
+    "vrm.mx", "vrm.qlnk", "vrm.soc", "vrm.wlan", "vrm.xob",
+};
+#else
 static const char* const CMD_DB_BCM_NODES[] =
 {
     "ACV", "CE0", "CN0", "CN1", "CO0", "LP0", "MC0", "MM0", "MM1",
@@ -142,6 +184,7 @@ static const char* const CMD_DB_VRM_NODES[] =
     "ldon4", "ldon5", "ldon6", "ldon7",
     "clka1", "clka2", "clka3", "clka4", "clka5", "clka6", "clka7", "clka8",
 };
+#endif
 
 static const Types::U16 CMD_DB_ARC_LEVELS[Peripherals::CMD_DB_ARC_LEVEL_COUNT] =
 {
@@ -346,54 +389,114 @@ static void HwspinlockWrite(void* context, Types::U64 offset, Types::U64 value, 
     hwspinlockLocks[lock] = claim;
 }
 
+#if defined(DM2Q_SOC_YUPIK)
+static void IpccRaisePending(Types::U32 packedId);
+#endif
+
 static void AossKick()
 {
+#if defined(DM2Q_SOC_YUPIK)
+    // No M52 a resposta do AOP ao canal QMP chega pelo IPCC (cliente 0, sinal 0), não por uma SPI: com a SPI do SM8550 o
+    // kernel nunca via o link subir e cada cliente do AOP (aopcc, modem, lpass, wpss, turing, devfreq) desistia após 5 s
+    // com -11. Sem o aopcc não existe o apb_pclk, e a kgsl-3d0 ficava adiada para sempre.
+    IpccRaisePending((Peripherals::IPCC_CLIENT_AOP << Peripherals::IPCC_CLIENT_SHIFT) | Peripherals::IPCC_SIGNAL_AOP_QMP);
+    return;
+#endif
     if (aossLine == Irq::INVALID_LINE) return;
 
     Irq::SetLevel(aossLine, false);
     Irq::Pulse(aossLine);
 }
 
+static Types::U64 AossReadValue(Types::U64 offset, Types::AccessSize size);
+
 static Types::U64 AossRead(void* context, Types::U64 offset, Types::AccessSize size, Types::Status& status)
 {
-    const Types::U64 width = AccessWidth(size);
-
     status = Types::Status::Ok;
+    return AossReadValue(offset, size);
+}
 
-    if (offset == Peripherals::AOSS_DESC_MAGIC) return Peripherals::QMP_MAGIC;
-    if (offset == Peripherals::AOSS_DESC_VERSION) return Peripherals::QMP_VERSION;
-    if (offset == Peripherals::AOSS_DESC_FEATURES) return 0;
-    if (offset == Peripherals::AOSS_UCORE_LINK_STATE) return Peripherals::QMP_STATE_UP;
-    if (offset == Peripherals::AOSS_UCORE_LINK_STATE_ACK) return MaskToWidth(aoss.ucoreLinkStateAck, width);
-    if (offset == Peripherals::AOSS_UCORE_CH_STATE) return Peripherals::QMP_STATE_UP;
-    if (offset == Peripherals::AOSS_UCORE_CH_STATE_ACK) return MaskToWidth(aoss.ucoreChStateAck, width);
-    if (offset == Peripherals::AOSS_UCORE_MBOX_SIZE) return Peripherals::AOSS_MBOX_SIZE;
-    if (offset == Peripherals::AOSS_UCORE_MBOX_OFFSET) return Peripherals::AOSS_MBOX_OFFSET;
-    if (offset == Peripherals::AOSS_MCORE_LINK_STATE) return MaskToWidth(aoss.mcoreLinkState, width);
-    if (offset == Peripherals::AOSS_MCORE_LINK_STATE_ACK) return MaskToWidth(aoss.mcoreLinkState, width);
-    if (offset == Peripherals::AOSS_MCORE_CH_STATE) return MaskToWidth(aoss.mcoreChState, width);
-    if (offset == Peripherals::AOSS_MCORE_CH_STATE_ACK) return MaskToWidth(aoss.mcoreChState, width);
-    if (offset == Peripherals::AOSS_MCORE_MBOX_SIZE) return Peripherals::AOSS_MBOX_SIZE;
-    if (offset == Peripherals::AOSS_MCORE_MBOX_OFFSET) return Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE;
+// O msgram do QMP é o descritor de 0x40 bytes (16 palavras u32) seguido das duas mailboxes de 0x80. O kernel lê o
+// descritor com memcpy_fromio de struct mbox_desc, em passos de 8 bytes, então a leitura ou a escrita pode cobrir
+// qualquer faixa de palavras: tudo sai do mesmo image, seja qual for a largura.
+static constexpr Types::U64 AOSS_WINDOW_BYTES = Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE * 2ull;
 
-    if (offset >= Peripherals::AOSS_MBOX_OFFSET && offset < Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE)
+static Types::U32 AossDescriptorWord(Types::U32 index)
+{
+    switch (index)
     {
-        const Types::U64 index = offset - Peripherals::AOSS_MBOX_OFFSET;
-        if (width > Peripherals::AOSS_MBOX_SIZE - index) return 0;
+    case 0: return Peripherals::QMP_MAGIC;
+    case 1: return Peripherals::QMP_VERSION;
+    case 2: return 0;
+    case 3: return Peripherals::QMP_STATE_UP;
+    case 4: return aoss.ucoreLinkStateAck;
+    case 5: return Peripherals::QMP_STATE_UP;
+    case 6: return aoss.ucoreChStateAck;
+    case 7: return Peripherals::AOSS_MBOX_SIZE;
+    case 8: return Peripherals::AOSS_MBOX_OFFSET;
+    case 9: return aoss.mcoreLinkState;
+    case 10: return aoss.mcoreLinkState;
+    case 11: return aoss.mcoreChState;
+    case 12: return aoss.mcoreChState;
+    case 13: return Peripherals::AOSS_MBOX_SIZE;
+    case 14: return Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE;
+    default: return 0;
+    }
+}
 
-        return GetLittle(aoss.ucoreMbox, index, static_cast<Types::U32>(width));
+static Types::U8 AossByteAt(Types::U64 position)
+{
+    if (position < Peripherals::AOSS_MBOX_OFFSET)
+    {
+        const Types::U32 word = AossDescriptorWord(static_cast<Types::U32>(position >> 2));
+
+        return static_cast<Types::U8>((word >> ((position & 3ull) * 8ull)) & 0xFFu);
     }
 
-    if (offset >= Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE
-        && offset < Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE * 2ull)
+    if (position < Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE)
     {
-        const Types::U64 index = offset - Peripherals::AOSS_MBOX_OFFSET - Peripherals::AOSS_MBOX_SIZE;
-        if (width > Peripherals::AOSS_MBOX_SIZE - index) return 0;
+        return aoss.ucoreMbox[position - Peripherals::AOSS_MBOX_OFFSET];
+    }
 
-        return GetLittle(aoss.mcoreMbox, index, static_cast<Types::U32>(width));
+    if (position < AOSS_WINDOW_BYTES)
+    {
+        return aoss.mcoreMbox[position - Peripherals::AOSS_MBOX_OFFSET - Peripherals::AOSS_MBOX_SIZE];
     }
 
     return 0;
+}
+
+static Types::U64 AossReadValue(Types::U64 offset, Types::AccessSize size)
+{
+    const Types::U64 width = AccessWidth(size);
+    Types::U64 value = 0;
+
+    for (Types::U64 index = 0; index < width; ++index)
+    {
+        value |= static_cast<Types::U64>(AossByteAt(offset + index)) << (index * 8ull);
+    }
+
+    return value;
+}
+
+static void AossWriteDescriptorByte(Types::U64 position, Types::U8 part, bool& stateTouched)
+{
+    Types::U32* field = nullptr;
+
+    switch (position >> 2)
+    {
+    case 4: field = &aoss.ucoreLinkStateAck; break;
+    case 6: field = &aoss.ucoreChStateAck; break;
+    case 9: field = &aoss.mcoreLinkState; break;
+    case 11: field = &aoss.mcoreChState; break;
+    default: break;
+    }
+
+    if (!field) return;
+
+    const Types::U32 shift = static_cast<Types::U32>((position & 3ull) * 8ull);
+    *field = (*field & ~(0xFFu << shift)) | (static_cast<Types::U32>(part) << shift);
+    stateTouched = true;
 }
 
 static void AossWrite(void* context, Types::U64 offset, Types::U64 value, Types::AccessSize size, Types::Status& status)
@@ -402,49 +505,44 @@ static void AossWrite(void* context, Types::U64 offset, Types::U64 value, Types:
 
     status = Types::Status::Ok;
 
-    if (offset == Peripherals::AOSS_UCORE_LINK_STATE_ACK)
+    bool stateTouched = false;
+    bool mailboxSizeTouched = false;
+
+    for (Types::U64 index = 0; index < width; ++index)
     {
-        aoss.ucoreLinkStateAck = static_cast<Types::U32>(value);
-        return;
+        const Types::U64 position = offset + index;
+        const Types::U8 part = static_cast<Types::U8>((value >> (index * 8ull)) & 0xFFull);
+
+        if (position < Peripherals::AOSS_MBOX_OFFSET)
+        {
+            AossWriteDescriptorByte(position, part, stateTouched);
+            continue;
+        }
+
+        if (position < Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE) continue;
+        if (position >= AOSS_WINDOW_BYTES) continue;
+
+        const Types::U64 mailboxIndex = position - Peripherals::AOSS_MBOX_OFFSET - Peripherals::AOSS_MBOX_SIZE;
+        aoss.mcoreMbox[mailboxIndex] = part;
+
+        if (mailboxIndex < 4ull) mailboxSizeTouched = true;
     }
 
-    if (offset == Peripherals::AOSS_UCORE_CH_STATE_ACK)
+    if (mailboxSizeTouched)
     {
-        aoss.ucoreChStateAck = static_cast<Types::U32>(value);
+#if defined(DM2Q_SOC_YUPIK)
         return;
+#else
+        std::memset(aoss.ucoreMbox, 0, sizeof(aoss.ucoreMbox));
+        std::memset(aoss.mcoreMbox, 0, sizeof(aoss.mcoreMbox));
+        AossKick();
+        return;
+#endif
     }
 
-    if (offset == Peripherals::AOSS_MCORE_LINK_STATE)
-    {
-        aoss.mcoreLinkState = static_cast<Types::U32>(value);
+    if (!stateTouched) return;
 
-        if (aoss.mcoreLinkState == Peripherals::QMP_STATE_UP) AossKick();
-
-        return;
-    }
-
-    if (offset == Peripherals::AOSS_MCORE_CH_STATE)
-    {
-        aoss.mcoreChState = static_cast<Types::U32>(value);
-
-        if (aoss.mcoreChState == Peripherals::QMP_STATE_UP) AossKick();
-
-        return;
-    }
-
-    if (offset < Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE) return;
-    if (offset >= Peripherals::AOSS_MBOX_OFFSET + Peripherals::AOSS_MBOX_SIZE * 2ull) return;
-
-    const Types::U64 index = offset - Peripherals::AOSS_MBOX_OFFSET - Peripherals::AOSS_MBOX_SIZE;
-    if (width > Peripherals::AOSS_MBOX_SIZE - index) return;
-
-    PutLittle(aoss.mcoreMbox, index, value, static_cast<Types::U32>(width));
-
-    if (index != 0) return;
-
-    std::memset(aoss.ucoreMbox, 0, sizeof(aoss.ucoreMbox));
-    std::memset(aoss.mcoreMbox, 0, sizeof(aoss.mcoreMbox));
-    AossKick();
+    if (aoss.mcoreLinkState == Peripherals::QMP_STATE_UP || aoss.mcoreChState == Peripherals::QMP_STATE_UP) AossKick();
 }
 
 static void IpccUpdateIrq()
@@ -485,6 +583,41 @@ static void IpccDropPending(Types::U32 index)
 
     ipcc.pendingCount = ipcc.pendingCount - 1;
 }
+
+#if defined(DM2Q_SOC_YUPIK)
+// O AOP lê o pacote da mailbox mcore quando chega a campainha (escrita do SEND_ID do IPCC), confirma zerando o
+// tamanho dessa mailbox e avisa o Linux pelo próprio IPCC (cliente 0, sinal 0). Nenhum cliente lê a mailbox ucore.
+static void AopQmpRequest()
+{
+    const Types::U32 size = static_cast<Types::U32>(GetLittle(aoss.mcoreMbox, 0, 4));
+    if (size == 0 || size > Peripherals::AOSS_MBOX_SIZE - 4u) return;
+
+    static constexpr Types::U32 PACKET_LOG_LIMIT = 12u;
+    static Types::U32 packetLogCount = 0;
+
+    if (packetLogCount < PACKET_LOG_LIMIT)
+    {
+        ++packetLogCount;
+        char text[Peripherals::AOSS_MBOX_SIZE];
+        Types::U32 length = 0;
+
+        for (; length < size && length + 1 < Peripherals::AOSS_MBOX_SIZE; ++length)
+        {
+            const Types::U8 byte = aoss.mcoreMbox[4u + length];
+            if (byte == 0) break;
+
+            text[length] = (byte >= 0x20 && byte < 0x7F) ? static_cast<char>(byte) : '.';
+        }
+
+        text[length] = '\0';
+        LOG_INFO(Log::Category::Device, "qmp: aop packet sz=%u \"%s\"", size, text);
+    }
+
+    std::memset(aoss.ucoreMbox, 0, sizeof(aoss.ucoreMbox));
+    std::memset(aoss.mcoreMbox, 0, sizeof(aoss.mcoreMbox));
+    IpccRaisePending((Peripherals::IPCC_CLIENT_AOP << Peripherals::IPCC_CLIENT_SHIFT) | Peripherals::IPCC_SIGNAL_AOP_QMP);
+}
+#endif
 
 static bool TmeRemoteStep()
 {
@@ -528,9 +661,9 @@ static Types::U64 IpccRead(void* context, Types::U64 offset, Types::AccessSize s
     status = Types::Status::Ok;
 
     if (offset != Peripherals::IPCC_RECV_ID) return 0;
-    if (ipcc.pendingCount == 0) return MaskToWidth(Peripherals::IPCC_NO_PENDING, AccessWidth(size));
 
-    return MaskToWidth(ipcc.pending[0], AccessWidth(size));
+    const Types::U32 id = ipcc.pendingCount == 0 ? Peripherals::IPCC_NO_PENDING : ipcc.pending[0];
+    return MaskToWidth(id, AccessWidth(size));
 }
 
 static void IpccWrite(void* context, Types::U64 offset, Types::U64 value, Types::AccessSize size, Types::Status& status)
@@ -547,6 +680,10 @@ static void IpccWrite(void* context, Types::U64 offset, Types::U64 value, Types:
         {
             if (TmeRemoteStep()) IpccRaisePending(packedId);
         }
+
+#if defined(DM2Q_SOC_YUPIK)
+        if (clientId == Peripherals::IPCC_CLIENT_AOP && signalId == Peripherals::IPCC_SIGNAL_AOP_QMP) AopQmpRequest();
+#endif
 
         if (!Peripherals::IpccIdIsKnown(packedId))
         {
@@ -1078,7 +1215,8 @@ Types::Status Peripherals::RegisterAll()
         "tsens0-critical", "tsens1-critical", "tsens2-critical"
     };
 
-    for (Types::U32 instance = 0; instance < Peripherals::TSENS_INSTANCE_COUNT; ++instance)
+    // Only the board's controllers get interrupt lines and registers (yupik has two).
+    for (Types::U32 instance = 0; instance < SocMap::TSENS_INSTANCES; ++instance)
     {
         tsensUpLowLines[instance] = Irq::Allocate(Gic::SPI_BASE + upLowIrqs[instance], TSENS_UPLOW_NAMES[instance]);
         tsensCriticalLines[instance] = Irq::Allocate(Gic::SPI_BASE + criticalIrqs[instance], TSENS_CRIT_NAMES[instance]);
@@ -1174,7 +1312,7 @@ Types::Status Peripherals::RegisterAll()
         SocMap::TSENS0_SROT_SIZE, SocMap::TSENS1_SROT_SIZE, SocMap::TSENS2_SROT_SIZE
     };
 
-    for (Types::U32 instance = 0; instance < Peripherals::TSENS_INSTANCE_COUNT; ++instance)
+    for (Types::U32 instance = 0; instance < SocMap::TSENS_INSTANCES; ++instance)
     {
         status = AddRegion(TSENS_TM_NAMES[instance], tmBases[instance], tmSizes[instance], TsensTmRead, TsensTmWrite,
                            &tsensBlocks[instance]);
@@ -1440,6 +1578,7 @@ bool Peripherals::CmdDbLookup(const char* id, Types::U32& address, Types::U32& l
     return false;
 }
 
+static_assert(SocMap::TSENS_INSTANCES <= Peripherals::TSENS_INSTANCE_COUNT, "more TSENS controllers than the model has slots for");
 static_assert(Peripherals::SNAPSHOT_CMD_DB_BYTES == SocMap::CMD_DB_SIZE,
     "Peripherals::SavedState carries the whole CMD_DB blob, so a change to SocMap::CMD_DB_SIZE must bump the Peripherals "
     "snapshot module version and this constant together");

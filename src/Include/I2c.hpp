@@ -6,6 +6,18 @@ namespace I2c
 {
     static constexpr Types::U32 REGISTER_COUNT = 256;
     static constexpr Types::U32 MAX_SLAVES = 4;
+#if defined(DM2Q_SOC_YUPIK)
+    // M52: um i2c-gpio só, /soc/i2c@17 da dtb (gpios = <&tlmm 8 0>, <&tlmm 9 0>: SDA 8, SCL 9; pinctrl com
+    // bias-disable, ou seja, pull-up externo da placa), com os sensores de aperto a96t3x6@20 e a96t3x6_sub@21.
+    // Os sensores não são modelados: o endereço recebe NACK e a transferência falha na hora. Sem este barramento, os
+    // pinos 8/9 liam 0 quando soltos e o i2c-algo-bit ficava em espera ativa no sclhi() até o timeout (HZ/10) a cada
+    // tentativa, o que custa minutos de relógio no intérprete.
+    static constexpr Types::U32 BUS_COUNT = 1;
+
+    static constexpr Types::U32 I2C17_BUS = 0;
+    static constexpr Types::U32 I2C17_SDA_PIN = 8;
+    static constexpr Types::U32 I2C17_SCL_PIN = 9;
+#else
     static constexpr Types::U32 BUS_COUNT = 2;
 
     static constexpr Types::U32 I2C50_BUS = 0;
@@ -15,6 +27,7 @@ namespace I2c
     static constexpr Types::U32 I2C51_BUS = 1;
     static constexpr Types::U32 I2C51_SDA_PIN = 4;
     static constexpr Types::U32 I2C51_SCL_PIN = 5;
+#endif
 
     static constexpr Types::U8 S2DOS05_ADDRESS = 0x60;
     static constexpr Types::U8 S2MPB02_ADDRESS = 0x59;

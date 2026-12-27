@@ -1,3 +1,8 @@
+// The M52 has its own controller behind this interface: SynapticsTcm.cpp.
+#include "SocMap.hpp"
+
+#if !defined(DM2Q_SOC_YUPIK)
+
 #include "Touchscreen.hpp"
 
 #include "FrameStats.hpp"
@@ -349,3 +354,5 @@ bool Touchscreen::RestoreState(const SavedState& source)
     UpdateInterrupt();
     return true;
 }
+
+#endif

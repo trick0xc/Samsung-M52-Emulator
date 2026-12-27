@@ -48,8 +48,17 @@ namespace SocMap
     inline constexpr std::int32_t PCIE0_MSI_SPI_BASE = 768;
     inline constexpr std::int32_t PCIE0_MSI_SPI_COUNT = 32;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 devicetree: tsens@c222000 / tsens@c223000 interrupts-extended, critical on SPI 508 and 509 (the
+    // upper-lower lines, 506 and 507, are the same as kalama's). The M52 has two controllers.
+    inline constexpr std::int32_t TSENS0_CRIT_IRQ = 508;
+    inline constexpr std::int32_t TSENS1_CRIT_IRQ = 509;
+    inline constexpr std::uint32_t TSENS_INSTANCES = 2u;
+#else
     inline constexpr std::int32_t TSENS0_CRIT_IRQ = 640;
     inline constexpr std::int32_t TSENS1_CRIT_IRQ = 641;
+    inline constexpr std::uint32_t TSENS_INSTANCES = 3u;
+#endif
     inline constexpr std::int32_t TSENS2_CRIT_IRQ = 642;
 
     inline constexpr std::uint32_t TSENS0_SENSORS = 16u;
@@ -77,9 +86,16 @@ namespace SocMap
     inline constexpr std::uint64_t AOP_MSG_RAM_SIZE = 0xEE000ULL;
     inline constexpr std::uint64_t CPUCP_RAM_BASE = 0x17D00000ULL;
     inline constexpr std::uint64_t CPUCP_RAM_SIZE = 0x10000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 devicetree: /reserved-memory/smem@80900000 and /reserved-memory/cmd_db@80860000 (no-map).
+    inline constexpr std::uint64_t SMEM_BASE = 0x80900000ULL;
+    inline constexpr std::uint64_t SMEM_SIZE = 0x200000ULL;
+    inline constexpr std::uint64_t CMD_DB_BASE = 0x80860000ULL;
+#else
     inline constexpr std::uint64_t SMEM_BASE = 0x81D00000ULL;
     inline constexpr std::uint64_t SMEM_SIZE = 0x200000ULL;
     inline constexpr std::uint64_t CMD_DB_BASE = 0x81C60000ULL;
+#endif
     inline constexpr std::uint64_t CMD_DB_SIZE = 0x20000ULL;
 
     inline constexpr std::uint64_t NODEV_CATCH_ALL_BASE = 0x00000000ULL;
@@ -238,15 +254,28 @@ namespace SocMap
     inline constexpr std::uint64_t I2C_SE6_BASE = 0x00A98000ULL;
     inline constexpr std::uint64_t I2C_SE6_SIZE = 0x4000ULL;
     inline constexpr std::int32_t I2C_SE6_IRQ = 363;
-    inline constexpr std::uint64_t UART0_GENI_SE7_BASE = 0x00A9C000ULL;
-    inline constexpr std::uint64_t UART0_GENI_SE7_SIZE = 0x4000ULL;
-    inline constexpr std::int32_t UART0_GENI_SE7_IRQ = 579;
+#if defined(DM2Q_SOC_YUPIK)
+    // The M52's debug console, /soc/qcom,qup_uart@994000 (qcom,msm-geni-console), SPI 606.
+    inline constexpr std::uint64_t UART0_GENI_BASE = 0x00994000ULL;
+    inline constexpr std::uint64_t UART0_GENI_SIZE = 0x4000ULL;
+    inline constexpr std::int32_t UART0_GENI_IRQ = 606;
+#else
+    inline constexpr std::uint64_t UART0_GENI_BASE = 0x00A9C000ULL;
+    inline constexpr std::uint64_t UART0_GENI_SIZE = 0x4000ULL;
+    inline constexpr std::int32_t UART0_GENI_IRQ = 579;
+#endif
     inline constexpr std::uint64_t PL011_BASE = 0x09000000ULL;
     inline constexpr std::uint64_t PL011_SIZE = 0x1000ULL;
     inline constexpr std::int32_t PL011_IRQ = 0;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // ufsphy_mem@1d87000 da dtb do M52 (reg 0x1d87000 0xe00), logo depois do host (0x1d84000 + 0x3000).
+    inline constexpr std::uint64_t UFS_PHY_BASE = 0x01D87000ULL;
+    inline constexpr std::uint64_t UFS_PHY_SIZE = 0xE00ULL;
+#else
     inline constexpr std::uint64_t UFS_PHY_BASE = 0x01D80000ULL;
     inline constexpr std::uint64_t UFS_PHY_SIZE = 0x2000ULL;
+#endif
     inline constexpr std::uint64_t UFS_BASE = 0x01D84000ULL;
     inline constexpr std::uint64_t UFS_SIZE = 0x3000ULL;
     inline constexpr std::int32_t UFS_IRQ = 265;
@@ -255,7 +284,13 @@ namespace SocMap
     inline constexpr std::uint64_t UFS_ICE_HWKM_BASE = 0x01D90000ULL;
     inline constexpr std::uint64_t UFS_ICE_HWKM_SIZE = 0x9000ULL;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 (dtb): qrng@10d3000, qcom,msm-rng. Mesmos registradores do modelo (dado em +0, status em +4 bit 0, pela
+    // desmontagem do msm_rng_direct_read); no endereço do SM8550 o init travava no MixHwrngIntoLinuxRng ("Data not available").
+    inline constexpr std::uint64_t PRNG_BASE = 0x010D3000ULL;
+#else
     inline constexpr std::uint64_t PRNG_BASE = 0x010C3000ULL;
+#endif
     inline constexpr std::uint64_t PRNG_SIZE = 0x1000ULL;
     inline constexpr std::uint64_t QCE_BAM_BASE = 0x01DC4000ULL;
     inline constexpr std::uint64_t QCE_BAM_SIZE = 0x28000ULL;
@@ -273,26 +308,56 @@ namespace SocMap
     inline constexpr std::uint64_t TZ_DIAG_LOG_BASE = 0x146B1000ULL;
     inline constexpr std::uint64_t TZ_DIAG_LOG_SIZE = 0x3000ULL;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // SM7325, from the M52 devicetree: /soc/interrupt-controller@17a00000 reg (GICD, GICR, stride
+    // 0x20000). The M52 devicetree declares no ITS, so the yupik board has none.
+    inline constexpr std::uint64_t GICD_BASE = 0x17A00000ULL;
+    inline constexpr std::uint64_t GICD_SIZE = 0x10000ULL;
+    inline constexpr bool GIC_ITS_PRESENT = false;
+    inline constexpr std::uint64_t GIC_ITS_BASE = 0x0ULL;
+    inline constexpr std::uint64_t GIC_ITS_SIZE = 0x0ULL;
+    inline constexpr std::uint64_t GICR_BASE = 0x17A60000ULL;
+    inline constexpr std::uint64_t GICR_SIZE = 0x100000ULL;
+#else
     inline constexpr std::uint64_t GICD_BASE = 0x17100000ULL;
     inline constexpr std::uint64_t GICD_SIZE = 0x10000ULL;
+    inline constexpr bool GIC_ITS_PRESENT = true;
     inline constexpr std::uint64_t GIC_ITS_BASE = 0x17140000ULL;
     inline constexpr std::uint64_t GIC_ITS_SIZE = 0x20000ULL;
     inline constexpr std::uint64_t GICR_BASE = 0x17180000ULL;
     inline constexpr std::uint64_t GICR_SIZE = 0x100000ULL;
+#endif
 
     inline constexpr std::uint64_t PDC_BASE = 0x0B220000ULL;
     inline constexpr std::uint64_t PDC_SIZE = 0x30000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 devicetree: /soc/qcom,rimps@17C00000, the second reg of /soc/interrupt-controller@b220000,
+    // and /soc/rsc@18200000 (drv-0..2 at 0x10000 apart, qcom,tcs-offset 0xd00, drv-2 on SPI 5).
+    inline constexpr std::uint64_t RIMPS_BASE = 0x17C00000ULL;
+    inline constexpr std::uint64_t RIMPS_SIZE = 0x10ULL;
+    inline constexpr std::uint64_t PDC_SPI_CONFIG_BASE = 0x17C000F0ULL;
+    inline constexpr std::uint64_t PDC_SPI_CONFIG_SIZE = 0x60ULL;
+    inline constexpr std::uint64_t APPS_RSC_BASE = 0x18200000ULL;
+#else
     inline constexpr std::uint64_t RIMPS_BASE = 0x17400000ULL;
     inline constexpr std::uint64_t RIMPS_SIZE = 0x10ULL;
     inline constexpr std::uint64_t PDC_SPI_CONFIG_BASE = 0x174000F0ULL;
     inline constexpr std::uint64_t PDC_SPI_CONFIG_SIZE = 0x64ULL;
     inline constexpr std::uint64_t APPS_RSC_BASE = 0x17A00000ULL;
+#endif
     inline constexpr std::uint64_t APPS_RSC_SIZE = 0x30000ULL;
     inline constexpr std::int32_t APPS_RSC_IRQ = 5;
     inline constexpr std::uint64_t L3_DCVS_TBL_BASE = 0x17D90100ULL;
     inline constexpr std::uint64_t L3_DCVS_TBL_SIZE = 0xA0ULL;
     inline constexpr std::uint64_t AOSSCC_BASE = 0x0C2A0000ULL;
     inline constexpr std::uint64_t AOSSCC_SIZE = 0x10000ULL;
+    // The SM8550 APSS clock controller. On yupik this address lies inside the GIC redistributors and
+    // the M52 devicetree has no block there, so the yupik board does not have it.
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr bool APSSCC_PRESENT = false;
+#else
+    inline constexpr bool APSSCC_PRESENT = true;
+#endif
     inline constexpr std::uint64_t APSSCC_BASE = 0x17A80000ULL;
     inline constexpr std::uint64_t APSSCC_SIZE = 0x10000ULL;
     inline constexpr std::uint64_t LPASSAONCC_BASE = 0x07E00000ULL;
@@ -309,7 +374,12 @@ namespace SocMap
     inline constexpr std::uint64_t VSENSE_LPASS_SIZE = 0x4000ULL;
     inline constexpr std::uint64_t CPUCP_CONTROL_BASE = 0x17D98000ULL;
     inline constexpr std::uint64_t CPUCP_CONTROL_SIZE = 0x1000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 devicetree: /soc/timer@17c20000 (arm,armv7-timer-mem), frames at 0x17c21000..0x17c2d000.
+    inline constexpr std::uint64_t QTIMER_BASE = 0x17C20000ULL;
+#else
     inline constexpr std::uint64_t QTIMER_BASE = 0x17420000ULL;
+#endif
     inline constexpr std::uint64_t QTIMER_SIZE = 0x10000ULL;
     inline constexpr std::uint64_t TME_SHARED_BASE = 0x22000000ULL;
     inline constexpr std::uint64_t TME_SHARED_SIZE = 0x4000ULL;
@@ -344,10 +414,19 @@ namespace SocMap
     inline constexpr std::uint64_t TSENS1_SROT_SIZE = 0x1000ULL;
     inline constexpr std::uint64_t TSENS2_SROT_BASE = 0x0C224000ULL;
     inline constexpr std::uint64_t TSENS2_SROT_SIZE = 0x1000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 devicetree: the tsens_tm_physical reg of tsens@c222000 and tsens@c223000.
+    inline constexpr std::uint64_t TSENS0_TM_BASE = 0x0C263000ULL;
+#else
     inline constexpr std::uint64_t TSENS0_TM_BASE = 0x0C271000ULL;
+#endif
     inline constexpr std::uint64_t TSENS0_TM_SIZE = 0x1000ULL;
     inline constexpr std::int32_t TSENS0_TM_IRQ = 506;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint64_t TSENS1_TM_BASE = 0x0C265000ULL;
+#else
     inline constexpr std::uint64_t TSENS1_TM_BASE = 0x0C272000ULL;
+#endif
     inline constexpr std::uint64_t TSENS1_TM_SIZE = 0x1000ULL;
     inline constexpr std::int32_t TSENS1_TM_IRQ = 507;
     inline constexpr std::uint64_t TSENS2_TM_BASE = 0x0C273000ULL;
@@ -361,8 +440,26 @@ namespace SocMap
     inline constexpr std::uint64_t TLMM_BASE = 0x0F000000ULL;
     inline constexpr std::uint64_t TLMM_SIZE = 0x1000000ULL;
     inline constexpr std::int32_t TLMM_IRQ = 208;
+#if defined(DM2Q_SOC_YUPIK)
+    // Árbitro SPMI v5 do SM7325: as cinco janelas do nó spmi@c440000 da dtb do M52
+    // (reg-names core | chnls | obsrvr | intr | cnfg). SPMI_BASE/SIZE é a janela core.
+    inline constexpr bool SPMI_ARBITER_V5 = true;
+    inline constexpr std::uint64_t SPMI_BASE = 0x0C440000ULL;
+    inline constexpr std::uint64_t SPMI_SIZE = 0x1100ULL;
+    inline constexpr std::uint64_t SPMI_CHNLS_BASE = 0x0C600000ULL;
+    inline constexpr std::uint64_t SPMI_CHNLS_SIZE = 0x2000000ULL;
+    inline constexpr std::uint64_t SPMI_OBSRVR_BASE = 0x0E600000ULL;
+    inline constexpr std::uint64_t SPMI_OBSRVR_SIZE = 0x100000ULL;
+    inline constexpr std::uint64_t SPMI_INTR_BASE = 0x0E700000ULL;
+    inline constexpr std::uint64_t SPMI_INTR_SIZE = 0xA0000ULL;
+    inline constexpr std::uint64_t SPMI_CNFG_BASE = 0x0C40A000ULL;
+    inline constexpr std::uint64_t SPMI_CNFG_SIZE = 0x26000ULL;
+#else
+    inline constexpr bool SPMI_ARBITER_V5 = false;
     inline constexpr std::uint64_t SPMI_BASE = 0x0C400000ULL;
     inline constexpr std::uint64_t SPMI_SIZE = 0x500000ULL;
+#endif
+    // PDC pino 1 nos dois perfis (no M52, qcom,pdc-ranges [0, 480, 40] leva o pino 1 à SPI 481).
     inline constexpr std::int32_t SPMI_IRQ = 481;
 
     inline constexpr std::uint64_t MDSS_TOP_BASE = 0x0AE00000ULL;
@@ -371,8 +468,15 @@ namespace SocMap
     inline constexpr std::uint64_t MDP_BASE = 0x0AE01000ULL;
     inline constexpr std::uint64_t MDP_SIZE = 0x8F000ULL;
     inline constexpr std::uint64_t DSI0_BASE = 0x0AE94000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 (dtb): um só DSI. O controlador ocupa 0x400 e o PHY v4.1 (5 nm) fica na mesma página, em 0xae94400,
+    // com a PLL em +0x500 (0xae94900); os offsets do PHY v4.0 batem com os do modelo (desmontagem).
+    inline constexpr std::uint64_t DSI0_SIZE = 0x400ULL;
+    inline constexpr std::uint64_t DSI_PHY0_BASE = 0x0AE94400ULL;
+#else
     inline constexpr std::uint64_t DSI0_SIZE = 0x1000ULL;
     inline constexpr std::uint64_t DSI_PHY0_BASE = 0x0AE95000ULL;
+#endif
     inline constexpr std::uint64_t DSI_PHY0_SIZE = 0xA00ULL;
     inline constexpr std::uint64_t DSI1_BASE = 0x0AE96000ULL;
     inline constexpr std::uint64_t DSI1_SIZE = 0x1000ULL;
@@ -397,16 +501,27 @@ namespace SocMap
     inline constexpr std::uint64_t GPU_SIZE = 0x40000ULL;
     inline constexpr std::uint64_t GMU_AO_BASE = 0x03D40000ULL;
     inline constexpr std::uint64_t GMU_AO_SIZE = 0x10000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint64_t GPU_RSCC_BASE = 0x03DE0000ULL;
+#else
     inline constexpr std::uint64_t GPU_RSCC_BASE = 0x03D50000ULL;
+#endif
     inline constexpr std::uint64_t GPU_RSCC_SIZE = 0x10000ULL;
     inline constexpr std::uint64_t GPU_CX_DBGC_BASE = 0x03D61000ULL;
     inline constexpr std::uint64_t GPU_CX_DBGC_SIZE = 0x1000ULL;
     inline constexpr std::uint64_t GMU_BASE = 0x03D68000ULL;
     inline constexpr std::uint64_t GMU_SIZE = 0x28000ULL;
     inline constexpr std::int32_t GMU_IRQ = 304;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::int32_t GPU_RBBM_IRQ = 300; // kgsl_3d0_irq na dtb do M52: o A642L avisa cada timestamp por aqui
+#endif
     inline constexpr std::uint64_t GPU_CX_MISC_BASE = 0x03D9E000ULL;
     inline constexpr std::uint64_t GPU_CX_MISC_SIZE = 0x2000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint64_t GMU_PDC_BASE = 0x0B290000ULL;
+#else
     inline constexpr std::uint64_t GMU_PDC_BASE = 0x0B280000ULL;
+#endif
     inline constexpr std::uint64_t GMU_PDC_SIZE = 0x10000ULL;
 
     inline constexpr std::uint64_t APPS_SMMU_BASE = 0x15000000ULL;
@@ -414,8 +529,13 @@ namespace SocMap
     inline constexpr std::uint64_t APPS_SMMU_TCU_BASE = 0x151FE000ULL;
     inline constexpr std::uint64_t APPS_SMMU_TCU_SIZE = 0x40ULL;
     inline constexpr std::uint64_t KGSL_SMMU_BASE = 0x03DA0000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint64_t KGSL_SMMU_SIZE = 0x20000ULL;
+    inline constexpr std::uint64_t KGSL_SMMU_IMPL_BASE = 0x03DD6000ULL; // tcu-base do M52
+#else
     inline constexpr std::uint64_t KGSL_SMMU_SIZE = 0x40000ULL;
     inline constexpr std::uint64_t KGSL_SMMU_IMPL_BASE = 0x03DE6000ULL;
+#endif
     inline constexpr std::uint64_t KGSL_SMMU_IMPL_SIZE = 0x1000ULL;
     inline constexpr std::uint64_t KGSL_QTB_BASE = 0x03DE8000ULL;
     inline constexpr std::uint64_t KGSL_QTB_SIZE = 0x1000ULL;
@@ -425,6 +545,15 @@ namespace SocMap
     inline constexpr std::uint64_t IPA_BASE = 0x03E00000ULL;
     inline constexpr std::uint64_t IPA_SIZE = 0x200000ULL;
     inline constexpr std::int32_t IPA_IRQ = 432;
+#if defined(DM2Q_SOC_YUPIK)
+    // The WCN6750 inside the SM7325, read on the M52: /proc/vmallocinfo has the register window its firmware announces and the
+    // page of its power state, /proc/interrupts the message interrupts (INTID 800 up, the 32 SPIs of qcom,wcn6750).
+    inline constexpr std::uint64_t WLAN_BAR_BASE = 0x61E00000ULL;
+    inline constexpr std::uint64_t WLAN_BAR_SIZE = 0x200000ULL;
+    inline constexpr std::uint64_t WLAN_POWER_STATE_BASE = 0x80C42000ULL;
+    inline constexpr std::uint32_t WLAN_MSI_INTID_BASE = 0x320U;
+    inline constexpr std::uint32_t WLAN_MSI_COUNT = 32U;
+#endif
     inline constexpr std::uint64_t PCIE0_PARF_BASE = 0x01C00000ULL;
     inline constexpr std::uint64_t PCIE0_PARF_SIZE = 0x4000ULL;
     inline constexpr std::int32_t PCIE0_PARF_IRQ = 590;
@@ -470,7 +599,11 @@ namespace SocMap
     inline constexpr std::uint64_t CAM_RPMH_BASE = 0x0BBF0000ULL;
     inline constexpr std::uint64_t CAM_RPMH_SIZE = 0x1F00ULL;
 
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::size_t REGION_COUNT = 171;
+#else
     inline constexpr std::size_t REGION_COUNT = 167;
+#endif
 
     inline constexpr Region REGIONS[REGION_COUNT] =
     {
@@ -491,7 +624,7 @@ namespace SocMap
         { "CAMCC", CAMCC_BASE, CAMCC_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
         { "DISPCC", DISPCC_BASE, DISPCC_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
         { "AOSSCC", AOSSCC_BASE, AOSSCC_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
-        { "APSSCC", APSSCC_BASE, APSSCC_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
+        { "APSSCC", APSSCC_BASE, APSSCC_SIZE, NO_IRQ, APSSCC_PRESENT ? RegionKind::EXCLUSIVE : RegionKind::NOT_MODELLED },
         { "LPASSAONCC", LPASSAONCC_BASE, LPASSAONCC_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
         { "REFGEN0", REFGEN0_BASE, REFGEN_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
         { "REFGEN1", REFGEN1_BASE, REFGEN_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
@@ -565,7 +698,7 @@ namespace SocMap
         { "I2C_HUB8_CHARGER", I2C_HUB8_CHARGER_BASE, I2C_HUB8_CHARGER_SIZE, I2C_HUB8_CHARGER_IRQ, RegionKind::EXCLUSIVE },
         { "I2C_HUB9", I2C_HUB9_BASE, I2C_HUB9_SIZE, I2C_HUB9_IRQ, RegionKind::EXCLUSIVE },        { "SPI_SE4_TOUCH", SPI_SE4_TOUCH_BASE, SPI_SE4_TOUCH_SIZE, SPI_SE4_TOUCH_IRQ, RegionKind::EXCLUSIVE },
         { "I2C_SE6", I2C_SE6_BASE, I2C_SE6_SIZE, I2C_SE6_IRQ, RegionKind::EXCLUSIVE },
-        { "UART0_GENI_SE7", UART0_GENI_SE7_BASE, UART0_GENI_SE7_SIZE, UART0_GENI_SE7_IRQ, RegionKind::EXCLUSIVE },
+        { "UART0_GENI", UART0_GENI_BASE, UART0_GENI_SIZE, UART0_GENI_IRQ, RegionKind::EXCLUSIVE },
         { "PL011", PL011_BASE, PL011_SIZE, PL011_IRQ, RegionKind::EXCLUSIVE },
 
         { "UFS_PHY", UFS_PHY_BASE, UFS_PHY_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
@@ -583,7 +716,7 @@ namespace SocMap
         { "TZ_DIAG_LOG", TZ_DIAG_LOG_BASE, TZ_DIAG_LOG_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
 
         { "GICD", GICD_BASE, GICD_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
-        { "GIC_ITS", GIC_ITS_BASE, GIC_ITS_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
+        { "GIC_ITS", GIC_ITS_BASE, GIC_ITS_SIZE, NO_IRQ, GIC_ITS_PRESENT ? RegionKind::EXCLUSIVE : RegionKind::NOT_MODELLED },
         { "GICR", GICR_BASE, GICR_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
 
         { "PDC", PDC_BASE, PDC_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
@@ -610,6 +743,12 @@ namespace SocMap
         { "LPI_SLEW", LPI_SLEW_BASE, LPI_SLEW_SIZE, NO_IRQ, RegionKind::NOT_MODELLED },
         { "TLMM", TLMM_BASE, TLMM_SIZE, TLMM_IRQ, RegionKind::EXCLUSIVE },
         { "SPMI", SPMI_BASE, SPMI_SIZE, SPMI_IRQ, RegionKind::EXCLUSIVE },
+#if defined(DM2Q_SOC_YUPIK)
+        { "SPMI_CHNLS", SPMI_CHNLS_BASE, SPMI_CHNLS_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
+        { "SPMI_OBSRVR", SPMI_OBSRVR_BASE, SPMI_OBSRVR_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
+        { "SPMI_INTR", SPMI_INTR_BASE, SPMI_INTR_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
+        { "SPMI_CNFG", SPMI_CNFG_BASE, SPMI_CNFG_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
+#endif
 
         { "MDSS_TOP", MDSS_TOP_BASE, MDSS_TOP_SIZE, MDSS_TOP_IRQ, RegionKind::EXCLUSIVE },
         { "MDP", MDP_BASE, MDP_SIZE, NO_IRQ, RegionKind::EXCLUSIVE },
@@ -678,7 +817,7 @@ namespace SocMap
         { "I2C_HUB8_CHARGER", I2C_HUB8_CHARGER_IRQ },
         { "I2C_HUB9", I2C_HUB9_IRQ },        { "SPI_SE4_TOUCH", SPI_SE4_TOUCH_IRQ },
         { "I2C_SE6", I2C_SE6_IRQ },
-        { "UART0_GENI_SE7", UART0_GENI_SE7_IRQ },
+        { "UART0_GENI", UART0_GENI_IRQ },
         { "PL011", PL011_IRQ },
         { "UFS", UFS_IRQ },
         { "SPSS", SPSS_IRQ },

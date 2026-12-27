@@ -42,6 +42,28 @@ struct EpssDomain
     Types::U32 maximumMillivolts;
 };
 
+#if defined(DM2Q_SOC_YUPIK)
+// Read on the owner's M52 (cpufreq/policyN/scaling_available_frequencies and related_cpus). The device health service checks
+// its thermal policy against these, and shows an "SSRM Warning" when a limit is not one of them.
+static const Types::U32 EPSS_SILVER_KHZ[] = { 300000, 691200, 806400, 940800, 1152000, 1324800, 1516800, 1651200, 1804800 };
+
+static const Types::U32 EPSS_GOLD_KHZ[] =
+{
+    691200, 940800, 1228800, 1344000, 1516800, 1651200, 1900800, 2054400, 2131200, 2400000
+};
+
+static const Types::U32 EPSS_PRIME_KHZ[] =
+{
+    806400, 1056000, 1324800, 1516800, 1766400, 1862400, 2035200, 2208000, 2380800, 2400000
+};
+
+static const EpssDomain EPSS_DOMAINS[ClockController::EPSS_DOMAIN_COUNT] =
+{
+    { EPSS_SILVER_KHZ, sizeof(EPSS_SILVER_KHZ) / sizeof(EPSS_SILVER_KHZ[0]), 4, 568, 852 },
+    { EPSS_GOLD_KHZ, sizeof(EPSS_GOLD_KHZ) / sizeof(EPSS_GOLD_KHZ[0]), 3, 568, 956 },
+    { EPSS_PRIME_KHZ, sizeof(EPSS_PRIME_KHZ) / sizeof(EPSS_PRIME_KHZ[0]), 1, 600, 1068 }
+};
+#else
 static const Types::U32 EPSS_SILVER_KHZ[] =
 {
     307200, 441600, 556800, 672000, 787200, 902400, 1017600, 1113600, 1228800, 1344000, 1459200, 1555200, 1670400, 1785600,
@@ -66,7 +88,174 @@ static const EpssDomain EPSS_DOMAINS[ClockController::EPSS_DOMAIN_COUNT] =
     { EPSS_GOLD_KHZ, sizeof(EPSS_GOLD_KHZ) / sizeof(EPSS_GOLD_KHZ[0]), 4, 568, 956 },
     { EPSS_PRIME_KHZ, sizeof(EPSS_PRIME_KHZ) / sizeof(EPSS_PRIME_KHZ[0]), 1, 600, 1068 }
 };
+#endif
 
+#if defined(DM2Q_SOC_YUPIK)
+// GCC do Yupik, gerado por tools/m52/gcc-tables.py do gcc_yupik_desc no Image da CYD2 (171 clocks) e conferido
+// contra o gcc-yupik.c do espelho Mesa-Labs (153 de 153 iguais). Os 3 branches sem halt_reg (gcc_disp_gpll0_clk_src, gcc_gpu_gpll0_clk_src, gcc_gpu_gpll0_div_clk_src) ficam de fora:
+// com haltReg 0 eles casariam com o MODE do GPLL0 no offset 0. Muxes, divisores e pós-divisores não precisam de status.
+static const GccBranchRow GCC_BRANCHES[] =
+{
+    { 0x6b080, 0x52000, 12 }, // gcc_aggre_noc_pcie_0_axi_clk
+    { 0x8d084, 0x52000, 11 }, // gcc_aggre_noc_pcie_1_axi_clk
+    { 0x770cc, 0x770cc, 0 }, // gcc_aggre_ufs_phy_axi_clk
+    { 0x0f080, 0x0f080, 0 }, // gcc_aggre_usb3_prim_axi_clk
+    { 0x9e080, 0x9e080, 0 }, // gcc_aggre_usb3_sec_axi_clk
+    { 0x26010, 0x26010, 0 }, // gcc_camera_hf_axi_clk
+    { 0x2601c, 0x2601c, 0 }, // gcc_camera_sf_axi_clk
+    { 0x0f07c, 0x0f07c, 0 }, // gcc_cfg_noc_usb3_prim_axi_clk
+    { 0x9e07c, 0x9e07c, 0 }, // gcc_cfg_noc_usb3_sec_axi_clk
+    { 0x71154, 0x71154, 0 }, // gcc_ddrss_gpu_axi_clk
+    { 0x8d080, 0x52000, 19 }, // gcc_ddrss_pcie_sf_clk
+    { 0x2700c, 0x2700c, 0 }, // gcc_disp_hf_axi_clk
+    { 0x27014, 0x27014, 0 }, // gcc_disp_sf_axi_clk
+    { 0x64000, 0x64000, 0 }, // gcc_gp1_clk
+    { 0x65000, 0x65000, 0 }, // gcc_gp2_clk
+    { 0x66000, 0x66000, 0 }, // gcc_gp3_clk
+    { 0x8c014, 0x8c014, 0 }, // gcc_gpu_iref_en
+    { 0x7100c, 0x7100c, 0 }, // gcc_gpu_memnoc_gfx_clk
+    { 0x71018, 0x71018, 0 }, // gcc_gpu_snoc_dvm_gfx_clk
+    { 0x6b038, 0x52000, 22 }, // gcc_pcie0_phy_rchng_clk
+    { 0x8d038, 0x52000, 23 }, // gcc_pcie1_phy_rchng_clk
+    { 0x6b028, 0x52008, 3 }, // gcc_pcie_0_aux_clk
+    { 0x6b024, 0x52008, 2 }, // gcc_pcie_0_cfg_ahb_clk
+    { 0x6b01c, 0x52008, 1 }, // gcc_pcie_0_mstr_axi_clk
+    { 0x6b030, 0x52008, 4 }, // gcc_pcie_0_pipe_clk
+    { 0x6b014, 0x52008, 0 }, // gcc_pcie_0_slv_axi_clk
+    { 0x6b010, 0x52008, 5 }, // gcc_pcie_0_slv_q2a_axi_clk
+    { 0x8d028, 0x52000, 29 }, // gcc_pcie_1_aux_clk
+    { 0x8d024, 0x52000, 28 }, // gcc_pcie_1_cfg_ahb_clk
+    { 0x8d01c, 0x52000, 27 }, // gcc_pcie_1_mstr_axi_clk
+    { 0x8d030, 0x52000, 30 }, // gcc_pcie_1_pipe_clk
+    { 0x8d014, 0x52000, 26 }, // gcc_pcie_1_slv_axi_clk
+    { 0x8d010, 0x52000, 25 }, // gcc_pcie_1_slv_q2a_axi_clk
+    { 0x90018, 0x52000, 20 }, // gcc_pcie_throttle_core_clk
+    { 0x3300c, 0x3300c, 0 }, // gcc_pdm2_clk
+    { 0x33004, 0x33004, 0 }, // gcc_pdm_ahb_clk
+    { 0x33008, 0x33008, 0 }, // gcc_pdm_xo4_clk
+    { 0x26008, 0x26008, 0 }, // gcc_qmip_camera_nrt_ahb_clk
+    { 0x2600c, 0x2600c, 0 }, // gcc_qmip_camera_rt_ahb_clk
+    { 0x27008, 0x27008, 0 }, // gcc_qmip_disp_ahb_clk
+    { 0x28008, 0x28008, 0 }, // gcc_qmip_video_vcodec_ahb_clk
+    { 0x23008, 0x52008, 9 }, // gcc_qupv3_wrap0_core_2x_clk
+    { 0x23000, 0x52008, 8 }, // gcc_qupv3_wrap0_core_clk
+    { 0x1700c, 0x52008, 10 }, // gcc_qupv3_wrap0_s0_clk
+    { 0x1713c, 0x52008, 11 }, // gcc_qupv3_wrap0_s1_clk
+    { 0x1726c, 0x52008, 12 }, // gcc_qupv3_wrap0_s2_clk
+    { 0x1739c, 0x52008, 13 }, // gcc_qupv3_wrap0_s3_clk
+    { 0x174cc, 0x52008, 14 }, // gcc_qupv3_wrap0_s4_clk
+    { 0x175fc, 0x52008, 15 }, // gcc_qupv3_wrap0_s5_clk
+    { 0x1772c, 0x52008, 16 }, // gcc_qupv3_wrap0_s6_clk
+    { 0x1785c, 0x52008, 17 }, // gcc_qupv3_wrap0_s7_clk
+    { 0x23140, 0x52008, 18 }, // gcc_qupv3_wrap1_core_2x_clk
+    { 0x23138, 0x52008, 19 }, // gcc_qupv3_wrap1_core_clk
+    { 0x1800c, 0x52008, 22 }, // gcc_qupv3_wrap1_s0_clk
+    { 0x1813c, 0x52008, 23 }, // gcc_qupv3_wrap1_s1_clk
+    { 0x1826c, 0x52008, 24 }, // gcc_qupv3_wrap1_s2_clk
+    { 0x1839c, 0x52008, 25 }, // gcc_qupv3_wrap1_s3_clk
+    { 0x184cc, 0x52008, 26 }, // gcc_qupv3_wrap1_s4_clk
+    { 0x185fc, 0x52008, 27 }, // gcc_qupv3_wrap1_s5_clk
+    { 0x1872c, 0x52000, 13 }, // gcc_qupv3_wrap1_s6_clk
+    { 0x1885c, 0x52000, 14 }, // gcc_qupv3_wrap1_s7_clk
+    { 0x17004, 0x52008, 6 }, // gcc_qupv3_wrap_0_m_ahb_clk
+    { 0x17008, 0x52008, 7 }, // gcc_qupv3_wrap_0_s_ahb_clk
+    { 0x18004, 0x52008, 20 }, // gcc_qupv3_wrap_1_m_ahb_clk
+    { 0x18008, 0x52008, 21 }, // gcc_qupv3_wrap_1_s_ahb_clk
+    { 0x75004, 0x75004, 0 }, // gcc_sdcc1_ahb_clk
+    { 0x75008, 0x75008, 0 }, // gcc_sdcc1_apps_clk
+    { 0x75024, 0x75024, 0 }, // gcc_sdcc1_ice_core_clk
+    { 0x14008, 0x14008, 0 }, // gcc_sdcc2_ahb_clk
+    { 0x14004, 0x14004, 0 }, // gcc_sdcc2_apps_clk
+    { 0x16008, 0x16008, 0 }, // gcc_sdcc4_ahb_clk
+    { 0x16004, 0x16004, 0 }, // gcc_sdcc4_apps_clk
+    { 0x9001c, 0x9001c, 0 }, // gcc_throttle_pcie_ahb_clk
+    { 0x26024, 0x26024, 0 }, // gcc_titan_nrt_throttle_core_clk
+    { 0x26018, 0x26018, 0 }, // gcc_titan_rt_throttle_core_clk
+    { 0x8c000, 0x8c000, 0 }, // gcc_ufs_1_clkref_en
+    { 0x77018, 0x77018, 0 }, // gcc_ufs_phy_ahb_clk
+    { 0x77010, 0x77010, 0 }, // gcc_ufs_phy_axi_clk
+    { 0x77064, 0x77064, 0 }, // gcc_ufs_phy_ice_core_clk
+    { 0x7709c, 0x7709c, 0 }, // gcc_ufs_phy_phy_aux_clk
+    { 0x77020, 0x77020, 0 }, // gcc_ufs_phy_rx_symbol_0_clk
+    { 0x770b8, 0x770b8, 0 }, // gcc_ufs_phy_rx_symbol_1_clk
+    { 0x7701c, 0x7701c, 0 }, // gcc_ufs_phy_tx_symbol_0_clk
+    { 0x7705c, 0x7705c, 0 }, // gcc_ufs_phy_unipro_core_clk
+    { 0x0f010, 0x0f010, 0 }, // gcc_usb30_prim_master_clk
+    { 0x0f01c, 0x0f01c, 0 }, // gcc_usb30_prim_mock_utmi_clk
+    { 0x0f018, 0x0f018, 0 }, // gcc_usb30_prim_sleep_clk
+    { 0x9e010, 0x9e010, 0 }, // gcc_usb30_sec_master_clk
+    { 0x9e01c, 0x9e01c, 0 }, // gcc_usb30_sec_mock_utmi_clk
+    { 0x9e018, 0x9e018, 0 }, // gcc_usb30_sec_sleep_clk
+    { 0x0f054, 0x0f054, 0 }, // gcc_usb3_prim_phy_aux_clk
+    { 0x0f058, 0x0f058, 0 }, // gcc_usb3_prim_phy_com_aux_clk
+    { 0x0f05c, 0x0f05c, 0 }, // gcc_usb3_prim_phy_pipe_clk
+    { 0x9e054, 0x9e054, 0 }, // gcc_usb3_sec_phy_aux_clk
+    { 0x9e058, 0x9e058, 0 }, // gcc_usb3_sec_phy_com_aux_clk
+    { 0x9e05c, 0x9e05c, 0 }, // gcc_usb3_sec_phy_pipe_clk
+    { 0x2800c, 0x2800c, 0 }, // gcc_video_axi0_clk
+    { 0x28010, 0x28010, 0 }, // gcc_video_mvp_throttle_core_clk
+    { 0x770cc, 0x770cc, 1 }, // gcc_aggre_ufs_phy_axi_hw_ctl_clk
+    { 0x77010, 0x77010, 1 }, // gcc_ufs_phy_axi_hw_ctl_clk
+    { 0x77064, 0x77064, 1 }, // gcc_ufs_phy_ice_core_hw_ctl_clk
+    { 0x7709c, 0x7709c, 1 }, // gcc_ufs_phy_phy_aux_hw_ctl_clk
+    { 0x7705c, 0x7705c, 1 }, // gcc_ufs_phy_unipro_core_hw_ctl_clk
+    { 0x8d088, 0x52008, 28 }, // gcc_aggre_noc_pcie_center_sf_axi_clk
+    { 0x90010, 0x52000, 18 }, // gcc_aggre_noc_pcie_tbu_clk
+    { 0x8c004, 0x8c004, 0 }, // gcc_pcie_clkref_en
+    { 0x8c008, 0x8c008, 0 }, // gcc_edp_clkref_en
+};
+
+static const Types::U32 GCC_RCGS[] =
+{
+    0x64004, // gcc_gp1_clk_src
+    0x65004, // gcc_gp2_clk_src
+    0x66004, // gcc_gp3_clk_src
+    0x6b058, // gcc_pcie_0_aux_clk_src
+    0x6b03c, // gcc_pcie_0_phy_rchng_clk_src
+    0x8d058, // gcc_pcie_1_aux_clk_src
+    0x8d03c, // gcc_pcie_1_phy_rchng_clk_src
+    0x33010, // gcc_pdm2_clk_src
+    0x17010, // gcc_qupv3_wrap0_s0_clk_src
+    0x17140, // gcc_qupv3_wrap0_s1_clk_src
+    0x17270, // gcc_qupv3_wrap0_s2_clk_src
+    0x173a0, // gcc_qupv3_wrap0_s3_clk_src
+    0x174d0, // gcc_qupv3_wrap0_s4_clk_src
+    0x17600, // gcc_qupv3_wrap0_s5_clk_src
+    0x17730, // gcc_qupv3_wrap0_s6_clk_src
+    0x17860, // gcc_qupv3_wrap0_s7_clk_src
+    0x18010, // gcc_qupv3_wrap1_s0_clk_src
+    0x18140, // gcc_qupv3_wrap1_s1_clk_src
+    0x18270, // gcc_qupv3_wrap1_s2_clk_src
+    0x183a0, // gcc_qupv3_wrap1_s3_clk_src
+    0x184d0, // gcc_qupv3_wrap1_s4_clk_src
+    0x18600, // gcc_qupv3_wrap1_s5_clk_src
+    0x18730, // gcc_qupv3_wrap1_s6_clk_src
+    0x18860, // gcc_qupv3_wrap1_s7_clk_src
+    0x7500c, // gcc_sdcc1_apps_clk_src
+    0x7502c, // gcc_sdcc1_ice_core_clk_src
+    0x1400c, // gcc_sdcc2_apps_clk_src
+    0x1600c, // gcc_sdcc4_apps_clk_src
+    0x77024, // gcc_ufs_phy_axi_clk_src
+    0x7706c, // gcc_ufs_phy_ice_core_clk_src
+    0x770a0, // gcc_ufs_phy_phy_aux_clk_src
+    0x77084, // gcc_ufs_phy_unipro_core_clk_src
+    0x0f020, // gcc_usb30_prim_master_clk_src
+    0x0f038, // gcc_usb30_prim_mock_utmi_clk_src
+    0x9e020, // gcc_usb30_sec_master_clk_src
+    0x9e038, // gcc_usb30_sec_mock_utmi_clk_src
+    0x0f064, // gcc_usb3_prim_phy_aux_clk_src
+    0x9e064, // gcc_usb3_sec_phy_aux_clk_src
+};
+
+static const GccPllRow GCC_PLLS[] =
+{
+    { 0x00000, 0 }, // gcc_gpll0
+    { 0x01000, 1 }, // gcc_gpll1
+    { 0x1e000, 9 }, // gcc_gpll10
+    { 0x76000, 4 }, // gcc_gpll4
+    { 0x1c000, 8 }, // gcc_gpll9
+};
+#else
 static const GccBranchRow GCC_BRANCHES[] =
 {
     { 0x1003c, 0x52000, 12 }, { 0x770e4, 0x770e4, 0 }, { 0x770e4, 0x770e4, 1 }, { 0x3908c, 0x3908c, 0 },
@@ -118,14 +307,51 @@ static const GccPllRow GCC_PLLS[] =
     { 0x7000, 7 },
     { 0x9000, 9 },
 };
+#endif
 
-static const Types::U32 VIDEOCC_PLLS[] = { 0x0, 0x1000 };
+#if defined(DM2Q_SOC_YUPIK)
+// DISPCC do Yupik, tirado do disp_cc_yupik_desc do Image do M52 (M526BXXS7CYD2) por
+// tools/m52/gcc-tables.py: 22 branches, 12 RCGs (rcg2/byte2/pixel) mais os 2 RCGs de DP (clk_dp_ops),
+// e a disp_cc_pll0 (Lucid) em 0x0. Mesmo layout de struct conferido no GCC (153 de 153).
+static const Types::U32 DISPCC_PLLS[] = { 0x0 };
+
+static const Types::U32 DISPCC_BRANCHES[] =
+{
+    0x01010, 0x01014, 0x0101c, 0x01024, 0x0102c, 0x01030, 0x01034, 0x01038,
+    0x0103c, 0x01040, 0x01044, 0x01048, 0x0104c, 0x01050, 0x01054, 0x01058,
+    0x0105c, 0x01060, 0x02004, 0x02008, 0x0200c, 0x05004,
+};
+
+static const Types::U32 DISPCC_RCGS[] =
+{
+    0x01078, 0x01090, 0x010a8, 0x010c0, 0x010d8, 0x010f4, 0x0110c, 0x01128,
+    0x01140, 0x01158, 0x01170, 0x01188, 0x011a0, 0x011d0,
+};
+#else
 static const Types::U32 DISPCC_PLLS[] = { 0x0, 0x1000 };
+#endif
 static const Types::U32 CAMCC_PLLS[] =
 {
     0x0, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000,
     0x7000, 0x8000, 0x9000, 0xa000, 0xb000, 0xc000,
 };
+
+#if defined(DM2Q_SOC_YUPIK)
+// VIDEOCC do Yupik, tirado do video_cc_yupik_desc do Image do M52 por tools/m52/gcc-tables.py: 8 branches, 3 RCGs e a
+// video_pll0 (Lucid) em 0x0.
+static const Types::U32 VIDEOCC_PLLS[] = { 0x0 };
+
+static const Types::U32 VIDEOCC_BRANCHES[] =
+{
+    0x02014, 0x03010, 0x05004, 0x07018, 0x07034, 0x08004, 0x0800c, 0x0801c,
+};
+
+static const Types::U32 VIDEOCC_RCGS[] =
+{
+    0x01000, 0x07000, 0x0701c,
+};
+#else
+static const Types::U32 VIDEOCC_PLLS[] = { 0x0, 0x1000 };
 
 static const Types::U32 VIDEOCC_BRANCHES[] =
 {
@@ -136,7 +362,9 @@ static const Types::U32 VIDEOCC_RCGS[] =
 {
     0x8000, 0x8018, 0x8030, 0x810c, 0x8128,
 };
+#endif
 
+#if !defined(DM2Q_SOC_YUPIK)
 static const Types::U32 DISPCC_BRANCHES[] =
 {
     0x8004, 0x8008, 0x800c, 0x8018, 0x8024, 0x8028, 0x802c, 0x8030,
@@ -154,6 +382,7 @@ static const Types::U32 DISPCC_RCGS[] =
     0x8238, 0x8254, 0x826c, 0x8284, 0x829c, 0x82b4, 0x82d0, 0x82e8,
     0xe03c, 0xe05c,
 };
+#endif
 
 static const Types::U32 CAMCC_BRANCHES[] =
 {
@@ -185,11 +414,30 @@ static const Types::U32 TCSRCC_BRANCHES[] =
     0x15100, 0x15104, 0x15108, 0x15110, 0x15114, 0x15118,
 };
 
+#if defined(DM2Q_SOC_YUPIK)
+// GPU CC do Yupik, tirado do gpu_cc_yupik_desc do Image do M52 por tools/m52/gcc-tables.py: 13 branches, 2 RCGs e as
+// duas PLLs Lucid em 0x0 e 0x100. Com as tabelas do SM8550 o gpu_cc_hub_clk_src (0x117c) ficava com UPDATE preso e a
+// kgsl-smmu caía em "Couldn't enable clock #2" (-16).
+static const Types::U32 GPUCC_PLLS[] = { 0x0, 0x100 };
+#else
 static const Types::U32 GPUCC_PLLS[] = { 0x0, 0x1000 };
+#endif
 static const Types::U32 AOSSCC_PLLS[] = { 0x0, 0x1000 };
 static const Types::U32 AOSSCC_RCGS[] = { 0x8074, 0x8090, 0x8108, 0x8120 };
 static const Types::U32 APSSCC_PLLS[] = { 0x0, 0x4000 };
 
+#if defined(DM2Q_SOC_YUPIK)
+static const Types::U32 GPUCC_BRANCHES[] =
+{
+    0x1004, 0x1064, 0x1078, 0x107c, 0x108c, 0x1090, 0x1098,
+    0x109c, 0x1178, 0x1204, 0x5000, 0x802c, 0x8030,
+};
+
+static const Types::U32 GPUCC_RCGS[] =
+{
+    0x1120, 0x117c,
+};
+#else
 static const Types::U32 GPUCC_BRANCHES[] =
 {
     0x7000, 0x9004, 0x9008, 0x900c, 0x90a8, 0x90b0, 0x90bc,
@@ -201,6 +449,7 @@ static const Types::U32 GPUCC_RCGS[] =
 {
     0x9318, 0x93ec, 0x9474,
 };
+#endif
 
 struct RpmhCmdState
 {
@@ -372,8 +621,11 @@ static void SeedEpss(BlockState& block)
             const Types::U32 span = table.maximumMillivolts - table.minimumMillivolts;
             const Types::U32 millivolts = table.minimumMillivolts + span * entry / (table.count - 1);
 
+            // A row that is no multiple of the crystal runs from the fixed 300 MHz source, which the driver knows by source 0.
+            const Types::U32 source = table.khz[entry] % ClockController::EPSS_XO_KHZ == 0 ? ClockController::EPSS_LUT_SOURCE_PLL : 0u;
+
             StoreWord(block, base + ClockController::EPSS_REG_FREQ_LUT + row * 4ull,
-                      ClockController::EPSS_LUT_SOURCE_PLL | (table.cores << ClockController::EPSS_LUT_CORE_SHIFT) | lValue);
+                      source | (table.cores << ClockController::EPSS_LUT_CORE_SHIFT) | lValue);
             StoreWord(block, base + ClockController::EPSS_REG_VOLT_LUT + row * 4ull, millivolts);
         }
     }
@@ -964,13 +1216,28 @@ static void MmioWrite(void* context, Types::U64 offset, Types::U64 value, Types:
 
 static void SeedGccPlls(BlockState& block)
 {
-    StoreWord(block, ClockController::GCC_GPLL0_BASE + ClockController::LUCID_OLE_L_VAL, ClockController::GCC_GPLL0_L_VALUE);
-    StoreWord(block, ClockController::GCC_GPLL0_BASE + ClockController::LUCID_OLE_ALPHA_VAL, ClockController::GCC_GPLL0_ALPHA_VALUE);
-    StoreWord(block, ClockController::GCC_GPLL0_BASE + ClockController::LUCID_OLE_USER_CTL, ClockController::GCC_GPLL0_USER_CTL_VALUE);
+    StoreWord(block, ClockController::GCC_GPLL0_BASE + ClockController::GCC_PLL_L_VAL, ClockController::GCC_GPLL0_L_VALUE);
+    StoreWord(block, ClockController::GCC_GPLL0_BASE + ClockController::GCC_PLL_ALPHA_VAL, ClockController::GCC_GPLL0_ALPHA_VALUE);
+    StoreWord(block, ClockController::GCC_GPLL0_BASE + ClockController::GCC_PLL_USER_CTL, ClockController::GCC_GPLL0_USER_CTL_VALUE);
+
+#if defined(DM2Q_SOC_YUPIK)
+    // As GPLLs do Yupik são "fixed lucid" com voto em 0x52010: o kernel não as configura, usa o estado
+    // em que a cadeia de boot as deixa. [INF] Fora de reset e em modo de voto (FSM), como uma PLL
+    // compartilhada fica; sem isso o registrador de modo lia 0 e o kernel esperava um lock que nunca
+    // vinha ("gcc_gpll0: failed to enable!", rodada D3), e a GPLL0 alimenta o AHB do display.
+    for (Types::U32 index = 0; index < CountOf(GCC_PLLS); ++index)
+    {
+        StoreWord(block, GCC_PLLS[index].modeReg, ClockController::PLL_VOTE_FSM_ENA | ClockController::PLL_RESET_N);
+    }
+#endif
+
+    // GPLL4 e GPLL9 do SM8550 (Lucid OLE); no Yupik esses offsets são outros registradores.
+#if !defined(DM2Q_SOC_YUPIK)
     StoreWord(block, ClockController::GCC_GPLL4_BASE + ClockController::LUCID_OLE_L_VAL, ClockController::GCC_GPLL4_L_VALUE);
     StoreWord(block, ClockController::GCC_GPLL4_BASE + ClockController::LUCID_OLE_ALPHA_VAL, ClockController::GCC_GPLL4_ALPHA_VALUE);
     StoreWord(block, ClockController::GCC_GPLL9_BASE + ClockController::LUCID_OLE_L_VAL, ClockController::GCC_GPLL9_L_VALUE);
     StoreWord(block, ClockController::GCC_GPLL9_BASE + ClockController::LUCID_OLE_ALPHA_VAL, ClockController::GCC_GPLL9_ALPHA_VALUE);
+#endif
 }
 
 static void ClearBlock(BlockState& block)
@@ -1057,6 +1324,9 @@ Types::Status ClockController::Initialise(const ClockController::Config& config)
         {
             const BlockDescriptor& descriptor = BLOCK_DESCRIPTORS[index];
             Mmio::Region region;
+
+            // A board without the APSS clock controller (yupik: its GIC redistributors sit there).
+            if (index == static_cast<Types::U32>(ClockController::Block::Apsscc) && !SocMap::APSSCC_PRESENT) continue;
 
             region.base = descriptor.base;
             region.size = descriptor.size;

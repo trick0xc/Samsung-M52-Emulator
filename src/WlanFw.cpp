@@ -1,8 +1,10 @@
 #include "WlanFw.hpp"
 
 #include "Log.hpp"
+#include "Memory.hpp"
 #include "Qmi.hpp"
 #include "Qrtr.hpp"
+#include "SocMap.hpp"
 #include "WlanCe.hpp"
 #include "WlanHtt.hpp"
 #include "WlanWmi.hpp"
@@ -12,6 +14,7 @@
 namespace
 {
     constexpr Types::U16 MSG_IND_REGISTER = 0x20;
+    constexpr Types::U16 MSG_FW_READY_IND = 0x21;
     constexpr Types::U16 MSG_WLAN_MODE = 0x22;
     constexpr Types::U16 MSG_WLAN_CFG = 0x23;
     constexpr Types::U16 MSG_CAP = 0x24;
@@ -23,14 +26,43 @@ namespace
     constexpr Types::U16 MSG_FW_INIT_DONE_IND = 0x38;
     constexpr Types::U16 MSG_M3_INFO = 0x3C;
     constexpr Types::U16 MSG_CAL_DONE_IND = 0x3E;
+    constexpr Types::U16 MSG_DEVICE_INFO = 0x4C;
+
+    // Fields of the board file download, and of the registration for indications, numbered as in the M52's wlfw_*_msg_v01_ei.
+    constexpr Types::U8 BDF_TLV_END = 0x14;
+    constexpr Types::U8 BDF_TLV_TYPE = 0x15;
+    constexpr Types::U8 BDF_TYPE_REGDB = 4;
+    constexpr Types::U8 REGISTER_TLV_FW_READY = 0x10;
+    constexpr Types::U8 REGISTER_TLV_FW_INIT_DONE = 0x18;
+    constexpr Types::U8 REGISTER_TLV_CAL_DONE = 0x1B;
 
     constexpr Types::U32 CHIP_ID = 0x2;
     constexpr Types::U32 CHIP_FAMILY = 0xB;
     constexpr Types::U32 BOARD_ID = 0xFF;
     constexpr Types::U32 SOC_ID = 0x40190210;
+#if defined(DM2Q_SOC_YUPIK)
+    // Reads as 1.0.1.3.229, the firmware the M52 runs (/sys/wifi/wifiver).
+    constexpr Types::U32 FW_VERSION = 0x101300E5;
+#else
     constexpr Types::U32 FW_VERSION = 0x00100000;
+#endif
     constexpr const char* FW_BUILD_TIME = "2025-06-01 00:00";
+#if defined(DM2Q_SOC_YUPIK)
+    constexpr const char* FW_BUILD_ID = "WLAN.MSL.1.0.1-EMULATOR";
+    // The kernel's icnss2 and cnss-daemon are both clients of the service.
+    constexpr Types::U32 MAX_CLIENTS = 4;
+    constexpr bool INDICATE_BY_REQUEST = true;
+    // Where the driver reads the chip's power state: two words of the firmware's own memory, the state (icnss_get_mhi_state) and
+    // whether the bus endpoint is awake (icnss_is_pci_ep_awake).
+    constexpr Types::GuestPhys POWER_STATE_ADDRESS = SocMap::WLAN_POWER_STATE_BASE;
+    constexpr Types::U32 POWER_STATE_BYTES = 8;
+    // hal_delayed_reg_write only touches a register at once in this state. Registers here never sleep, so it never changes.
+    constexpr Types::U32 POWER_STATE_ACTIVE = 1;
+#else
     constexpr const char* FW_BUILD_ID = "WLAN.HSP.1.1-EMULATOR";
+    constexpr Types::U32 MAX_CLIENTS = 1;
+    constexpr bool INDICATE_BY_REQUEST = false;
+#endif
 
     constexpr Types::U32 CAL_SEGMENT_BYTES = 0x40000;
     constexpr Types::U32 MEM_TYPE_CAL = 4;
@@ -58,13 +90,21 @@ namespace
         bool used;
     };
 
+    struct Client
+    {
+        Types::U32 node;
+        Types::U32 port;
+        bool known;
+        bool wantsReady;
+        bool wantsInitDone;
+        bool wantsCalDone;
+    };
+
     struct Firmware
     {
         WlanFw::ModeChange modeChange;
         void* context;
-        Types::U32 clientNode;
-        Types::U32 clientPort;
-        bool clientKnown;
+        Client clients[MAX_CLIENTS];
         WlanFw::Mode mode;
         WlanFw::Config config;
         Types::U32 bdfSegments;
@@ -83,8 +123,6 @@ namespace
 
     void Indicate(Types::U16 id)
     {
-        if (!gFirmware.clientKnown) return;
-
         Qmi::Message message;
         Qmi::Begin(message, Qmi::TYPE_INDICATION, 0, id);
 
@@ -99,9 +137,72 @@ namespace
             Qmi::AddBytes(message, 0x01, segments, sizeof(segments));
         }
 
-        LOG_INFO(Log::Category::Device, "wlanfw: indication 0x%x", id);
-        Send(gFirmware.clientNode, gFirmware.clientPort, message);
+        for (const Client& client : gFirmware.clients)
+        {
+            if (!client.known) continue;
+            if (INDICATE_BY_REQUEST && id == MSG_FW_READY_IND && !client.wantsReady) continue;
+            if (INDICATE_BY_REQUEST && id == MSG_FW_INIT_DONE_IND && !client.wantsInitDone) continue;
+            if (INDICATE_BY_REQUEST && id == MSG_CAL_DONE_IND && !client.wantsCalDone) continue;
+
+            LOG_INFO(Log::Category::Device, "wlanfw: indication 0x%x to %u:%u", id, client.node, client.port);
+            Qmi::Message copy = message;
+            Send(client.node, client.port, copy);
+        }
     }
+
+    void Register(Types::U32 node, Types::U32 port, const Types::U8* payload, Types::U32 length)
+    {
+        Client* slot = &gFirmware.clients[MAX_CLIENTS - 1];
+
+        for (Client& client : gFirmware.clients)
+        {
+            if (client.known && (client.node != node || client.port != port)) continue;
+
+            slot = &client;
+            break;
+        }
+
+        Types::U8 ready = 0;
+        Types::U8 initDone = 0;
+        Types::U8 calDone = 0;
+
+        Qmi::TlvU8(payload, length, REGISTER_TLV_FW_READY, ready);
+        Qmi::TlvU8(payload, length, REGISTER_TLV_FW_INIT_DONE, initDone);
+        Qmi::TlvU8(payload, length, REGISTER_TLV_CAL_DONE, calDone);
+        *slot = { node, port, true, ready != 0, initDone != 0, calDone != 0 };
+    }
+
+#if defined(DM2Q_SOC_YUPIK)
+    // wlfw_device_info_resp_msg_v01: where the registers of the integrated chip are.
+    void AddDeviceInfo(Qmi::Message& message)
+    {
+        const Types::U32 state[2] = { POWER_STATE_ACTIVE, 0 };
+
+        static_assert(sizeof(state) == POWER_STATE_BYTES);
+        Memory::WriteBlock(POWER_STATE_ADDRESS, state, sizeof(state));
+        Qmi::AddU64(message, 0x10, SocMap::WLAN_BAR_BASE);
+        Qmi::AddU32(message, 0x11, static_cast<Types::U32>(SocMap::WLAN_BAR_SIZE));
+        Qmi::AddU64(message, 0x12, POWER_STATE_ADDRESS);
+        Qmi::AddU32(message, 0x13, POWER_STATE_BYTES);
+    }
+
+    // The board files come in segments: the regulatory database first, then the board data, whose last segment starts the
+    // firmware. There is no memory to lend it and no M3 image, as there is on a PCIe chip.
+    void BoardDataReceived(const Types::U8* payload, Types::U32 length)
+    {
+        Types::U8 end = 0;
+        Types::U8 type = 0;
+
+        Qmi::TlvU8(payload, length, BDF_TLV_END, end);
+        Qmi::TlvU8(payload, length, BDF_TLV_TYPE, type);
+
+        if (end == 0) return;
+
+        LOG_INFO(Log::Category::Device, "wlanfw: board file type %u complete, %u segments so far", type, gFirmware.bdfSegments);
+
+        if (type != BDF_TYPE_REGDB) Indicate(MSG_FW_INIT_DONE_IND);
+    }
+#endif
 
     void AddCapabilities(Qmi::Message& message)
     {
@@ -314,10 +415,27 @@ namespace
         LOG_INFO(Log::Category::Device, "wlanfw: htc control message %u", id);
     }
 
+    // The state of one run of the driver: its HTC endpoints and all that was agreed over them.
+    void ResetSession()
+    {
+        for (Endpoint& endpoint : gFirmware.endpoints) endpoint = {};
+
+        gFirmware.endpoints[0] = { WlanFw::SERVICE_HTC_CONTROL, HTC_CONTROL_CE, 0, true };
+        gFirmware.htcReadySent = false;
+        gFirmware.htcStarted = false;
+        WlanWmi::Reset();
+        WlanHtt::Reset();
+    }
+
     void SetMode(WlanFw::Mode mode)
     {
         gFirmware.mode = mode;
         LOG_INFO(Log::Category::Device, "wlanfw: mode %u", static_cast<unsigned>(mode));
+
+#if defined(DM2Q_SOC_YUPIK)
+        // Turning Wi-Fi off stops the firmware's work but not its subsystem: the next mission mode starts from nothing.
+        if (mode == WlanFw::Mode::Off) ResetSession();
+#endif
 
         if (mode == WlanFw::Mode::Mission && !gFirmware.htcReadySent) SendReady();
         if (gFirmware.modeChange) gFirmware.modeChange(gFirmware.context, mode);
@@ -330,9 +448,7 @@ void WlanFw::Reset(ModeChange modeChange, void* context)
     gFirmware.modeChange = modeChange;
     gFirmware.context = context;
     gFirmware.mode = Mode::None;
-    gFirmware.endpoints[0] = { SERVICE_HTC_CONTROL, HTC_CONTROL_CE, 0, true };
-    WlanWmi::Reset();
-    WlanHtt::Reset();
+    ResetSession();
 }
 
 void WlanFw::HandleQmi(Types::U32 port, Types::U32 sourceNode, Types::U32 sourcePort, const Types::U8* payload, Types::U32 length)
@@ -353,20 +469,23 @@ void WlanFw::HandleQmi(Types::U32 port, Types::U32 sourceNode, Types::U32 source
     Qmi::AddResult(response, true, 0);
 
     if (header.message == MSG_CAP) AddCapabilities(response);
+#if defined(DM2Q_SOC_YUPIK)
+    if (header.message == MSG_DEVICE_INFO) AddDeviceInfo(response);
+#endif
 
     Send(sourceNode, sourcePort, response);
 
     if (header.message == MSG_IND_REGISTER)
     {
-        gFirmware.clientNode = sourceNode;
-        gFirmware.clientPort = sourcePort;
-        gFirmware.clientKnown = true;
+        Register(sourceNode, sourcePort, payload, length);
         return;
     }
 
     if (header.message == MSG_HOST_CAP)
     {
+#if !defined(DM2Q_SOC_YUPIK)
         Indicate(MSG_REQUEST_MEM_IND);
+#endif
         return;
     }
 
@@ -379,6 +498,9 @@ void WlanFw::HandleQmi(Types::U32 port, Types::U32 sourceNode, Types::U32 source
     if (header.message == MSG_BDF_DOWNLOAD)
     {
         ++gFirmware.bdfSegments;
+#if defined(DM2Q_SOC_YUPIK)
+        BoardDataReceived(payload, length);
+#endif
         return;
     }
 
@@ -403,7 +525,15 @@ void WlanFw::HandleQmi(Types::U32 port, Types::U32 sourceNode, Types::U32 source
 
         SetMode(static_cast<Mode>(mode));
 
-        if (static_cast<Mode>(mode) == Mode::Calibration) Indicate(MSG_CAL_DONE_IND);
+        if (static_cast<Mode>(mode) == Mode::Calibration)
+        {
+            Indicate(MSG_CAL_DONE_IND);
+#if defined(DM2Q_SOC_YUPIK)
+            // The integrated chip goes on after its first calibration without a restart: it says it is ready, and icnss2 then
+            // probes the driver.
+            Indicate(MSG_FW_READY_IND);
+#endif
+        }
     }
 }
 
@@ -454,22 +584,37 @@ void WlanFw::SendHtcMessage(Types::U16 id)
 {
     Types::U8 message[4] = {};
 
+    // The host reads a suspend as complete only with its command credits back: they go first, on the same pipe.
+    ReturnCredits();
     std::memcpy(message, &id, 2);
     SendControl(message, sizeof(message));
 }
 
-void WlanFw::Service()
+void WlanFw::Service(Types::U64 periods)
 {
-    if (gFirmware.htcStarted) WlanWmi::Service();
+    if (gFirmware.htcStarted) WlanWmi::Service(periods);
 
     ReturnCredits();
 }
 
+bool WlanFw::NextWork(Types::U64& periods)
+{
+    periods = 0;
+
+    for (const Endpoint& endpoint : gFirmware.endpoints)
+    {
+        if (endpoint.used && endpoint.credits != 0) return true;
+    }
+
+    return gFirmware.htcStarted && WlanWmi::NextWork(periods);
+}
+
 void WlanFw::ClientGone(Types::U32 node, Types::U32 port)
 {
-    if (!gFirmware.clientKnown || node != gFirmware.clientNode || port != gFirmware.clientPort) return;
-
-    gFirmware.clientKnown = false;
+    for (Client& client : gFirmware.clients)
+    {
+        if (client.known && client.node == node && client.port == port) client = {};
+    }
 }
 
 WlanFw::Mode WlanFw::CurrentMode()
@@ -484,9 +629,14 @@ const WlanFw::Config& WlanFw::TargetConfig()
 
 void WlanFw::SaveState(std::vector<Types::U8>& blob)
 {
-    StateBlob::PutU32(blob, gFirmware.clientNode);
-    StateBlob::PutU32(blob, gFirmware.clientPort);
-    StateBlob::PutU32(blob, gFirmware.clientKnown ? 1 : 0);
+    for (const Client& client : gFirmware.clients)
+    {
+        StateBlob::PutU32(blob, client.node);
+        StateBlob::PutU32(blob, client.port);
+        StateBlob::PutU32(blob, (client.known ? 1u : 0u) | (client.wantsInitDone ? 2u : 0u) | (client.wantsCalDone ? 4u : 0u) |
+                                     (client.wantsReady ? 8u : 0u));
+    }
+
     StateBlob::PutU32(blob, static_cast<Types::U32>(gFirmware.mode));
     StateBlob::PutU32(blob, gFirmware.bdfSegments);
     StateBlob::Put(blob, &gFirmware.config, sizeof(gFirmware.config));
@@ -498,9 +648,19 @@ void WlanFw::SaveState(std::vector<Types::U8>& blob)
 
 bool WlanFw::RestoreState(StateBlob::Cursor& cursor)
 {
-    gFirmware.clientNode = StateBlob::GetU32(cursor);
-    gFirmware.clientPort = StateBlob::GetU32(cursor);
-    gFirmware.clientKnown = StateBlob::GetU32(cursor) != 0;
+    for (Client& client : gFirmware.clients)
+    {
+        client.node = StateBlob::GetU32(cursor);
+        client.port = StateBlob::GetU32(cursor);
+
+        const Types::U32 flags = StateBlob::GetU32(cursor);
+
+        client.known = (flags & 1u) != 0;
+        client.wantsInitDone = (flags & 2u) != 0;
+        client.wantsCalDone = (flags & 4u) != 0;
+        client.wantsReady = (flags & 8u) != 0;
+    }
+
     gFirmware.mode = static_cast<Mode>(StateBlob::GetU32(cursor));
     gFirmware.bdfSegments = StateBlob::GetU32(cursor);
     StateBlob::Get(cursor, &gFirmware.config, sizeof(gFirmware.config));

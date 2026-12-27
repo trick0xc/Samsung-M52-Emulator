@@ -12,7 +12,8 @@ namespace WlanWmi
     void Reset();
     void Start();
     void HandleCommand(const Types::U8* data, Types::U32 length);
-    void Service();
+    void Service(Types::U64 periods);
+    bool NextWork(Types::U64& periods);
     void SaveState(std::vector<Types::U8>& blob);
     bool RestoreState(StateBlob::Cursor& cursor);
 }

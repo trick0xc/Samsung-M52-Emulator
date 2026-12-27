@@ -10,6 +10,7 @@ namespace Smem
     static constexpr Types::U16 HOST_ADSP = 2u;
     static constexpr Types::U16 HOST_CDSP = 5u;
     static constexpr Types::U16 HOST_SPSS = 8u;
+    static constexpr Types::U16 HOST_WPSS = 13u;
     static constexpr Types::U32 EDGE_COUNT = 4u;
 
     static constexpr Types::U16 PRIVATE_CANARY = 0xA5A5u;
@@ -39,13 +40,64 @@ namespace Smem
     static constexpr Types::U32 NUM_ITEMS = 1024u;
 
     static constexpr Types::U16 ITEM_SOCINFO = 137u;
+
+    // Samsung's SMEM items, which the bootloader fills on the phone (include/linux/samsung/sec_smem.h of
+    // the M52 kernel, CONFIG_SEC_SMEM_VENDOR1_VERSION 7). The M52 kernel panics in sec_smem_probe when
+    // VENDOR1 is missing; no reader checks magic, version, size or a checksum. The values are the M52's
+    // own, read on the phone (M526BXXS7CYD2) from /sys/class/sec/sec_hw_param/ddr_info and eye_rd_info:
+    // replicated data, not an emulation of what the bootloader measures.
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr bool SAMSUNG_VENDOR_ITEMS = true;
+#else
+    static constexpr bool SAMSUNG_VENDOR_ITEMS = false;
+#endif
+    static constexpr Types::U16 ITEM_VENDOR0 = 134u;
+    static constexpr Types::U16 ITEM_VENDOR1 = 135u;
+    static constexpr Types::U32 VENDOR0_BYTES = 96u;             // sizeof(sec_smem_id_vendor0_v2_t)
+    static constexpr Types::U32 VENDOR1_BYTES = 288u;            // sizeof(sec_smem_id_vendor1_v7_t)
+    static constexpr Types::U32 VENDOR1_DECLARED_BYTES = VENDOR1_BYTES;  // the entry's size; 0 makes qcom_smem_get fail
+    static constexpr bool VENDOR0_PRESENT = true;
+    static constexpr Types::U64 VENDOR0_MAGIC = 0x304E4556304E4556ull;  // "VEN0VEN0"
+    static constexpr Types::U64 VENDOR0_VERSION = 2u;
+    static constexpr Types::U64 VENDOR1_MAGIC = 0x314E4556314E4556ull;  // "VEN1VEN1"
+    static constexpr Types::U64 VENDOR1_VERSION = 7u;
+    // VENDOR0 +0x10: vendor in [3:0] (1 = "SEC"), revision id 1 in [15:8], 2 in [23:16], density in [31:24].
+    static constexpr Types::U32 VENDOR0_DDR_VENDOR = 0x06010701u;
+    static constexpr Types::U8 VENDOR1_HW_REV = 5u;                     // ro.boot.revision, (board-id,05)
+    static constexpr Types::U32 VENDOR1_DDR_TRAINING_VERSION = 0x0106002Au;  // "DSF":"262.42"
+    static constexpr Types::U32 VENDOR1_OFFSET_HW_REV = 0x10u;
+    static constexpr Types::U32 VENDOR1_OFFSET_DDR_TRAINING = 0x68u;
     static constexpr Types::U16 ITEM_MINIDUMP = 602u;
     static constexpr Types::U16 ITEM_QMP_TME = 629u;
 
     static constexpr Types::U32 SOCINFO_BYTES = 384u;
     static constexpr Types::U32 SOCINFO_FORMAT = 16u;
-    static constexpr Types::U32 SOCINFO_ID_KALAMA = 519u;
+#if defined(DM2Q_SOC_YUPIK)
+    // The M52's own socinfo, read from /sys/devices/soc0 on the phone (M526BXXS7CYD2): YUPIK, revision
+    // 1.0, raw id 402, chip family 0x76, raw device family 0x6 and number 0x18, SM_KODIAK, IDP (34,
+    // the devicetree's qcom,board-id 0x22).
+    static constexpr Types::U32 SOCINFO_ID = 475u;
+    static constexpr Types::U32 SOCINFO_VERSION = 0x10000u;
+    static constexpr Types::U32 SOCINFO_RAW_ID = 402u;
+    static constexpr Types::U32 SOCINFO_RAW_VERSION = 0u;
+    static constexpr Types::U32 SOCINFO_HW_PLATFORM = 34u;
+    static constexpr Types::U32 SOCINFO_CHIP_FAMILY = 0x76u;
+    static constexpr Types::U32 SOCINFO_RAW_DEVICE_FAMILY = 0x6u;
+    static constexpr Types::U32 SOCINFO_RAW_DEVICE_NUMBER = 0x18u;
+    static constexpr const char* SOCINFO_BUILD_ID = "QEMU-SM7325";
+    static constexpr const char* SOCINFO_CHIP_NAME = "SM_KODIAK";
+#else
+    static constexpr Types::U32 SOCINFO_ID = 519u;
     static constexpr Types::U32 SOCINFO_VERSION = 0x20000u;
+    static constexpr Types::U32 SOCINFO_RAW_ID = SOCINFO_ID;
+    static constexpr Types::U32 SOCINFO_RAW_VERSION = SOCINFO_VERSION;
+    static constexpr Types::U32 SOCINFO_HW_PLATFORM = 8u;
+    static constexpr Types::U32 SOCINFO_CHIP_FAMILY = 6u;
+    static constexpr Types::U32 SOCINFO_RAW_DEVICE_FAMILY = 6u;
+    static constexpr Types::U32 SOCINFO_RAW_DEVICE_NUMBER = SOCINFO_ID;
+    static constexpr const char* SOCINFO_BUILD_ID = "QEMU-SM8550";
+    static constexpr const char* SOCINFO_CHIP_NAME = "kalama";
+#endif
     static constexpr Types::U32 SOCINFO_SUBSET_PART_COUNT = 17u;
     static constexpr Types::U32 SOCINFO_SUBSET_PART_OFFSET = 192u;
 
@@ -82,6 +134,9 @@ namespace Smem
     static constexpr Types::U16 SMP2P_ADSP_OUT_ITEM = 429u;
     static constexpr Types::U16 SMP2P_CDSP_IN_ITEM = 94u;
     static constexpr Types::U16 SMP2P_CDSP_OUT_ITEM = 432u;
+    // The Wi-Fi subsystem of the M52 (qcom,smp2p-wpss in its devicetree).
+    static constexpr Types::U16 SMP2P_WPSS_IN_ITEM = 617u;
+    static constexpr Types::U16 SMP2P_WPSS_OUT_ITEM = 616u;
     static constexpr Types::U32 SMP2P_MAGIC = 0x504D5324u;
     static constexpr Types::U32 SMP2P_ITEM_BYTES = 344u;
     static constexpr Types::U32 SMP2P_MAX_ENTRY = 16u;
@@ -99,10 +154,13 @@ namespace Smem
     static constexpr Types::U32 ADSP_SMP2P_SIGNAL = 2u;
     static constexpr Types::U32 CDSP_IPCC_CLIENT = 6u;
     static constexpr Types::U32 CDSP_SMP2P_SIGNAL = 2u;
+    static constexpr Types::U32 WPSS_IPCC_CLIENT = 0x18u;
+    static constexpr Types::U32 WPSS_SMP2P_SIGNAL = 2u;
 
     static constexpr Types::U32 MODEM_PAS_ID = 4u;
     static constexpr Types::U32 ADSP_PAS_ID = 1u;
     static constexpr Types::U32 CDSP_PAS_ID = 18u;
+    static constexpr Types::U32 WPSS_PAS_ID = 6u;
 
     struct Config
     {

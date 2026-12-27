@@ -58,6 +58,13 @@ static const char* const SMP2P_INBOUND_NAMES[Smem::SMP2P_INBOUND_ENTRIES] =
     "rdbg"
 };
 
+static const char* const SMP2P_WPSS_INBOUND_NAMES[Smem::SMP2P_INBOUND_ENTRIES] =
+{
+    "slave-kernel",
+    "wlan",
+    "rdbg"
+};
+
 static bool initialised = false;
 static Smem::Config activeConfig = {};
 static Smem::ResetSink resetSink = nullptr;
@@ -198,17 +205,17 @@ static void SeedSocinfo(Types::GuestPhys address)
     Smem::FillBytes(address, 0, Smem::SOCINFO_BYTES);
 
     Smem::WriteWord(address + 0, Smem::SOCINFO_FORMAT);
-    Smem::WriteWord(address + 4, Smem::SOCINFO_ID_KALAMA);
+    Smem::WriteWord(address + 4, Smem::SOCINFO_ID);
     Smem::WriteWord(address + 8, Smem::SOCINFO_VERSION);
-    Smem::WriteBytes(address + 12, "QEMU-SM8550", 12);
-    Smem::WriteWord(address + 44, Smem::SOCINFO_ID_KALAMA);
-    Smem::WriteWord(address + 48, Smem::SOCINFO_VERSION);
-    Smem::WriteWord(address + 52, 8u);
+    Smem::WriteBytes(address + 12, Smem::SOCINFO_BUILD_ID, TerminatedLength(Smem::SOCINFO_BUILD_ID));
+    Smem::WriteWord(address + 44, Smem::SOCINFO_RAW_ID);
+    Smem::WriteWord(address + 48, Smem::SOCINFO_RAW_VERSION);
+    Smem::WriteWord(address + 52, Smem::SOCINFO_HW_PLATFORM);
     Smem::WriteWord(address + 56, 0x10000u);
-    Smem::WriteWord(address + 108, 6u);
-    Smem::WriteWord(address + 112, 6u);
-    Smem::WriteWord(address + 116, Smem::SOCINFO_ID_KALAMA);
-    Smem::WriteBytes(address + 124, "kalama", 7);
+    Smem::WriteWord(address + 108, Smem::SOCINFO_CHIP_FAMILY);
+    Smem::WriteWord(address + 112, Smem::SOCINFO_RAW_DEVICE_FAMILY);
+    Smem::WriteWord(address + 116, Smem::SOCINFO_RAW_DEVICE_NUMBER);
+    Smem::WriteBytes(address + 124, Smem::SOCINFO_CHIP_NAME, TerminatedLength(Smem::SOCINFO_CHIP_NAME));
     Smem::WriteWord(address + 156, 3u);
     Smem::WriteWord(address + 160, 0u);
     Smem::WriteWord(address + 164, Smem::SOCINFO_SUBSET_PART_COUNT);
@@ -271,6 +278,44 @@ static void WriteEntryHeader(Types::GuestPhys entry, Types::U16 item, Types::U32
     Smem::WriteWord(entry + ENTRY_OFFSET_RESERVED, 0);
 }
 
+static void WriteDoubleword(Types::GuestPhys address, Types::U64 value)
+{
+    Smem::WriteWord(address, static_cast<Types::U32>(value));
+    Smem::WriteWord(address + 4, static_cast<Types::U32>(value >> 32));
+}
+
+// sec_smem_id_vendor0_v2_t: header {magic, version}, then ddr_vendor, which the sec_hw_param readers split.
+static void SeedSamsungVendor0(Types::GuestPhys address)
+{
+    Smem::FillBytes(address, 0, Smem::VENDOR0_BYTES);
+    WriteDoubleword(address + 0, Smem::VENDOR0_MAGIC);
+    WriteDoubleword(address + 8, Smem::VENDOR0_VERSION);
+    Smem::WriteWord(address + 0x10, Smem::VENDOR0_DDR_VENDOR);
+    LOG_INFO(Log::Category::Device, "smem: VENDOR0 (134) v2 at 0x%llx, %u bytes: magic VEN0VEN0, ddr_vendor 0x%08x (SEC, rev1 0x%02x, rev2 0x%02x, density 0x%02x)",
+             static_cast<unsigned long long>(address), Smem::VENDOR0_BYTES, Smem::VENDOR0_DDR_VENDOR,
+             (Smem::VENDOR0_DDR_VENDOR >> 8) & 0xFFu, (Smem::VENDOR0_DDR_VENDOR >> 16) & 0xFFu, Smem::VENDOR0_DDR_VENDOR >> 24);
+}
+
+// sec_smem_id_vendor1_v7_t: header, share (hw_rev[3] first), ddr_stat, ap_health/apps/vreg pointers the
+// kernel fills itself, then ddr_training at 0x68. The training arrays stay zero: they are zero on the phone.
+static void SeedSamsungVendor1(Types::GuestPhys address, Types::U32 bytes)
+{
+    if (bytes == 0)
+    {
+        LOG_INFO(Log::Category::Device, "smem: VENDOR1 (135) present at 0x%llx with a declared size of 0 (experiment)",
+                 static_cast<unsigned long long>(address));
+        return;
+    }
+    Smem::FillBytes(address, 0, bytes);
+    WriteDoubleword(address + 0, Smem::VENDOR1_MAGIC);
+    WriteDoubleword(address + 8, Smem::VENDOR1_VERSION);
+    Smem::WriteBytes(address + Smem::VENDOR1_OFFSET_HW_REV, &Smem::VENDOR1_HW_REV, 1);
+    Smem::WriteWord(address + Smem::VENDOR1_OFFSET_DDR_TRAINING, Smem::VENDOR1_DDR_TRAINING_VERSION);
+    LOG_INFO(Log::Category::Device, "smem: VENDOR1 (135) v7 at 0x%llx, %u bytes: magic VEN1VEN1, hw_rev %u, ddr_training.version 0x%08x (DSF %u.%u)",
+             static_cast<unsigned long long>(address), bytes, Smem::VENDOR1_HW_REV, Smem::VENDOR1_DDR_TRAINING_VERSION,
+             Smem::VENDOR1_DDR_TRAINING_VERSION >> 16, Smem::VENDOR1_DDR_TRAINING_VERSION & 0xFFFFu);
+}
+
 static void SeedGlobalPartition()
 {
     const Types::GuestPhys partition = Smem::GlobalPartition();
@@ -280,7 +325,7 @@ static void SeedGlobalPartition()
     const Types::U32 minidumpData = minidumpEntry + Smem::PRIVATE_ENTRY_BYTES;
     const Types::U32 qmpEntry = minidumpData + Smem::MINIDUMP_BYTES;
     const Types::U32 qmpData = Smem::QMP_TME_DATA_OFFSET;
-    const Types::U32 freeUncached = qmpData + Smem::QMP_TME_BYTES;
+    Types::U32 freeUncached = qmpData + Smem::QMP_TME_BYTES;
 
     WriteMagic(partition, "$PRT");
     Smem::WriteHalf(partition + PART_OFFSET_HOST0, Smem::GLOBAL_HOST);
@@ -297,6 +342,22 @@ static void SeedGlobalPartition()
 
     WriteEntryHeader(partition + qmpEntry, Smem::ITEM_QMP_TME, Smem::QMP_TME_BYTES);
     SeedQmpTme(partition + qmpData);
+
+    // The bootloader's Samsung items, appended after QMP-TME with honest sizes in their entries; the
+    // uncached free pointer moves past them so later allocations (SMP2P) land after.
+    if (Smem::SAMSUNG_VENDOR_ITEMS)
+    {
+        if (Smem::VENDOR0_PRESENT)
+        {
+            WriteEntryHeader(partition + freeUncached, Smem::ITEM_VENDOR0, Smem::VENDOR0_BYTES);
+            SeedSamsungVendor0(partition + freeUncached + Smem::PRIVATE_ENTRY_BYTES);
+            freeUncached = freeUncached + Smem::PRIVATE_ENTRY_BYTES + Smem::VENDOR0_BYTES;
+        }
+        WriteEntryHeader(partition + freeUncached, Smem::ITEM_VENDOR1, Smem::VENDOR1_DECLARED_BYTES);
+        SeedSamsungVendor1(partition + freeUncached + Smem::PRIVATE_ENTRY_BYTES, Smem::VENDOR1_DECLARED_BYTES);
+        freeUncached = freeUncached + Smem::PRIVATE_ENTRY_BYTES + Smem::VENDOR1_DECLARED_BYTES;
+        Smem::WriteWord(partition + PART_OFFSET_FREE_UNCACHED, freeUncached);
+    }
 }
 
 static void SeedPartitionTable()
@@ -457,6 +518,9 @@ Types::GuestPhys Smem::HostPartition(Types::U16 host)
     {
         if (EDGE_HOSTS[index] == host) return PartitionZero() + index * Smem::PARTITION_SIZE;
     }
+
+    // qcom_smem_alloc and qcom_smem_get use the global partition for a host that has none of its own.
+    if (host == Smem::HOST_WPSS) return Smem::GlobalPartition();
 
     return 0;
 }
@@ -662,9 +726,10 @@ bool Smem::Smp2pPublish(Types::U16 host, Types::U16 item)
     for (Types::U32 index = 0; index < Smem::SMP2P_INBOUND_ENTRIES; ++index)
     {
         const Types::GuestPhys slot = address + Smem::SMP2P_HEADER_BYTES + index * (Smem::SMP2P_ENTRY_NAME_BYTES + 4u);
-        const Types::U32 length = static_cast<Types::U32>(std::strlen(SMP2P_INBOUND_NAMES[index]));
+        const char* name = host == Smem::HOST_WPSS ? SMP2P_WPSS_INBOUND_NAMES[index] : SMP2P_INBOUND_NAMES[index];
+        const Types::U32 length = static_cast<Types::U32>(std::strlen(name));
 
-        Smem::WriteBytes(slot, SMP2P_INBOUND_NAMES[index], length);
+        Smem::WriteBytes(slot, name, length);
         Smem::WriteWord(slot + Smem::SMP2P_ENTRY_NAME_BYTES, 0u);
     }
 
@@ -781,6 +846,13 @@ void Smem::PasEvent(Types::U32 pasId, bool start)
         client = Smem::MODEM_IPCC_CLIENT;
         signal = Smem::MODEM_SMP2P_SIGNAL;
         name = "modem";
+        break;
+    case Smem::WPSS_PAS_ID:
+        host = Smem::HOST_WPSS;
+        item = Smem::SMP2P_WPSS_IN_ITEM;
+        client = Smem::WPSS_IPCC_CLIENT;
+        signal = Smem::WPSS_SMP2P_SIGNAL;
+        name = "wpss";
         break;
     default:
         return;

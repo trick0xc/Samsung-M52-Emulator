@@ -1,5 +1,6 @@
 #include "Uart.hpp"
 
+#include "Machine.hpp"
 #include "Gic.hpp"
 
 #include "Log.hpp"
@@ -213,10 +214,16 @@ static void FlushLocked()
     state.txLineLength = 0;
 }
 
-static void UpdateInterruptLocked()
+static bool InterruptPendingLocked()
 {
     const Types::U32 mainStatus = state.mIrqStatus | (state.txWatermark != 0 ? Uart::M_TX_FIFO_WATERMARK_EN : 0u);
-    const bool pending = ((mainStatus & state.mIrqEnable) != 0) || ((state.sIrqStatus & state.sIrqEnable) != 0);
+
+    return ((mainStatus & state.mIrqEnable) != 0) || ((state.sIrqStatus & state.sIrqEnable) != 0);
+}
+
+static void UpdateInterruptLocked()
+{
+    const bool pending = InterruptPendingLocked();
 
     if (interruptLine != Irq::INVALID_LINE) Irq::SetLevel(interruptLine, pending);
 }
@@ -227,12 +234,28 @@ static void EmitByteLocked(Types::U8 value)
     ++state.txLineLength;
     ++state.bytesTransmitted;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // Samsung's activity manager says so on the kernel console.
+    static constexpr char UP[] = "!@Boot: bootcomplete";
+
+    if (value == '\n' && HostOs::FindBytes(state.txLine, state.txLineLength, UP, sizeof(UP) - 1) != nullptr) Machine::GuestIsUp();
+#endif
+
     if (value == '\n' || state.txLineLength == Uart::TX_LINE_BUFFER_BYTES) FlushLocked();
 }
 
+#if defined(DM2Q_SOC_YUPIK)
+// O msm_geni_serial do M52 põe um caractere por palavra da FIFO quando a porta é o console (fifo_width_bytes = 1). Contando
+// quatro, o comando terminava cedo demais, o resto de cur_tx_remaining ficava negativo no driver e a IRQ de watermark nunca
+// mais desligava.
+static constexpr Types::U32 TX_BYTES_PER_WORD = 1u;
+#else
+static constexpr Types::U32 TX_BYTES_PER_WORD = Uart::BYTES_PER_FIFO_WORD;
+#endif
+
 static void WriteTxFifoLocked(Types::U32 value)
 {
-    for (Types::U32 index = 0; index < Uart::BYTES_PER_FIFO_WORD; ++index)
+    for (Types::U32 index = 0; index < TX_BYTES_PER_WORD; ++index)
     {
         const Types::U8 byte = static_cast<Types::U8>((value >> (index * 8)) & 0xFFu);
 
@@ -486,8 +509,8 @@ static void MmioWrite(void* context, Types::U64 offset, Types::U64 value, Types:
 Uart::Config Uart::DefaultConfig()
 {
     Uart::Config config;
-    config.base = Uart::SM8550_UART0_BASE;
-    config.interruptId = Uart::SM8550_UART0_INTERRUPT;
+    config.base = Uart::UART0_BASE;
+    config.interruptId = Uart::UART0_INTERRUPT;
     config.registerMmio = true;
     config.writeToStdout = true;
 
@@ -686,9 +709,7 @@ void Uart::SaveState(Uart::SavedState& saved)
     saved.rxCount = state.rxCount;
     saved.txLineLength = state.txLineLength;
 
-    const bool pending = ((state.mIrqStatus & state.mIrqEnable) != 0) || ((state.sIrqStatus & state.sIrqEnable) != 0);
-
-    saved.interruptLevel = pending ? 1u : 0u;
+    saved.interruptLevel = InterruptPendingLocked() ? 1u : 0u;
 
     for (Types::U32 index = 0; index < Uart::RX_FIFO_DEPTH_BYTES; ++index) saved.rxFifo[index] = state.rxFifo[index];
 
@@ -737,11 +758,9 @@ bool Uart::RestoreState(const Uart::SavedState& saved)
         state.txLine[index] = static_cast<char>(saved.txLine[index]);
     }
 
-    const bool pending = ((state.mIrqStatus & state.mIrqEnable) != 0) || ((state.sIrqStatus & state.sIrqEnable) != 0);
-    const bool line = interruptLine != Irq::INVALID_LINE && Irq::CurrentLevel(interruptLine);
-    const bool agreed = interruptLine == Irq::INVALID_LINE || line == pending;
-
+    // O nível sai dos registradores restaurados: snapshots de antes de 2026-12-25 gravavam interruptLevel sem o watermark da FIFO.
+    UpdateInterruptLocked();
     ReleaseGuard();
 
-    return agreed && pending == (saved.interruptLevel != 0);
+    return true;
 }

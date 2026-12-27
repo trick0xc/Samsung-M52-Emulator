@@ -1,5 +1,6 @@
 #include "Gpu.hpp"
 
+#include "A6xx.hpp"
 #include "Clock.hpp"
 #include "Gic.hpp"
 #include "GpuBands.hpp"
@@ -14,13 +15,16 @@
 #include "Log.hpp"
 #include "Memory.hpp"
 #include "Mmio.hpp"
+#include "Mmu.hpp"
 #include "Pm4Capture.hpp"
 #include "Smmu.hpp"
 #include "SocMap.hpp"
+#include "Surface.hpp"
 #include "HostOs.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -164,6 +168,10 @@ static_assert(SocMap::GMU_BASE - SocMap::GPU_BASE == Gpu::GMU_REGMAP_BASE_DWORD 
               "kgsl_regmap indexes every gen7 register as a dword from the kgsl_3d0_reg_memory base, so the gmu "
               "window origin must be exactly that many dwords above it");
 
+#if defined(DM2Q_SOC_YUPIK)
+static bool oobGpuHeld; // o kernel pediu a GPU acordada (OOB do GMU)
+#endif
+
 static Types::U64 AccessWidth(Types::AccessSize size)
 {
     const Types::U64 width = static_cast<Types::U64>(size);
@@ -176,6 +184,36 @@ static Types::U64 MaskToWidth(Types::U64 value, Types::U64 width)
     if (width >= 8ull) return value;
 
     return value & ((1ull << (width * 8ull)) - 1ull);
+}
+
+// O kernel copia o firmware do GMU com memcpy_toio: bytes soltos até alinhar e depois palavras de 64 bits.
+static Types::U32 StoreLanes(Types::U32* registers, Types::U64 words, Types::U64 offset, Types::U64 value, Types::U64 width)
+{
+    const Types::U64 index = offset / 4ull;
+    const Types::U32 shift = static_cast<Types::U32>(offset & 3ull) * 8u;
+
+    if (width >= 4ull)
+    {
+        registers[index] = static_cast<Types::U32>(value);
+
+        if (width == 8ull && index + 1ull < words) registers[index + 1ull] = static_cast<Types::U32>(value >> 32ull);
+    }
+    else
+    {
+        const Types::U32 mask = static_cast<Types::U32>(((1ull << (width * 8ull)) - 1ull) << shift);
+
+        registers[index] = (registers[index] & ~mask) | ((static_cast<Types::U32>(value) << shift) & mask);
+    }
+
+    return registers[index];
+}
+
+static Types::U64 LoadLanes(const Types::U32* registers, Types::U64 words, Types::U64 offset, Types::U64 width)
+{
+    const Types::U64 index = offset / 4ull;
+    const Types::U64 high = width == 8ull && index + 1ull < words ? registers[index + 1ull] : 0ull;
+
+    return MaskToWidth((static_cast<Types::U64>(registers[index]) | (high << 32ull)) >> ((offset & 3ull) * 8ull), width);
 }
 
 static constexpr Types::U64 GpuOffset(Types::U64 dword)
@@ -1144,6 +1182,11 @@ static void RingDoorbell(Types::U32 value)
 
     if ((value & Gpu::HOST2GMU_OOB_GPU_CLEAR) != 0u) powerState = Gpu::RPMH_STATE_IFPC;
 
+#if defined(DM2Q_SOC_YUPIK)
+    if ((value & Gpu::HOST2GMU_OOB_GPU_SET) != 0u) oobGpuHeld = true;
+    if ((value & Gpu::HOST2GMU_OOB_GPU_CLEAR) != 0u) oobGpuHeld = false;
+#endif
+
     if ((value & Gpu::HOST2GMU_OOB_PERFCNTR_SET) != 0u) gmu2hostInterrupt |= Gpu::GMU2HOST_OOB_PERFCNTR_ACK;
 
     for (Types::U32 index = 0; index < Gpu::DISPATCH_QUEUE_COUNT; ++index)
@@ -1155,6 +1198,499 @@ static void RingDoorbell(Types::U32 value)
 
     UpdateInterrupt();
 }
+
+#if defined(DM2Q_SOC_YUPIK)
+// Frente do Adreno 642L (a6xx). O kernel do M52 usa o caminho sem escalonador por hardware (adreno_a6xx_gmu_gpudev): põe os
+// pacotes num de quatro ringbuffers, escreve o CP_RB_WPTR e espera o CACHE_FLUSH_TS na IRQ da GPU (SPI 300).
+static Irq::Line rbbmLine = Irq::INVALID_LINE;
+static Types::U64 ringBases[A6xx::RINGS];
+static bool ringBusy;
+static Types::U32 ringRuns;
+static Types::U32 preemptions;
+static constexpr Types::U32 RING_LOG_LIMIT = 24u;
+static constexpr Types::U32 MAX_RING_DWORDS = 1u << 20;
+
+static Types::U64 GpuRegisterPair(Types::U32 reg)
+{
+    return static_cast<Types::U64>(gpuRegisters[reg]) | (static_cast<Types::U64>(gpuRegisters[reg + 1u]) << 32);
+}
+
+static void SetGpuRegisterPair(Types::U32 reg, Types::U64 value)
+{
+    gpuRegisters[reg] = static_cast<Types::U32>(value);
+    gpuRegisters[reg + 1u] = static_cast<Types::U32>(value >> 32);
+}
+
+static void UpdateRbbmInterrupt()
+{
+    if (rbbmLine == Irq::INVALID_LINE) return;
+
+    Irq::SetLevel(rbbmLine, (gpuRegisters[A6xx::RBBM_INT_0_STATUS] & gpuRegisters[A6xx::RBBM_INT_0_MASK]) != 0u);
+}
+
+static void RaiseRbbm(Types::U32 bits)
+{
+    gpuRegisters[A6xx::RBBM_INT_0_STATUS] |= bits;
+    UpdateRbbmInterrupt();
+}
+
+static Types::U64 CurrentPageTable()
+{
+    return KgslSmmu::ContextBankTtbr0(KgslSmmu::FindContextBank(KgslSmmu::STREAM_GFX3D_USER));
+}
+
+static Types::U32 RingSlot(Types::U64 base)
+{
+    for (Types::U32 index = 0; index < A6xx::RINGS; ++index)
+    {
+        if (ringBases[index] == base) return index;
+    }
+
+    for (Types::U32 index = 0; index < A6xx::RINGS; ++index)
+    {
+        if (ringBases[index] != 0ull) continue;
+
+        ringBases[index] = base;
+
+        return index;
+    }
+
+    return A6xx::RINGS - 1u;
+}
+
+// O trecho do anel entre o RPTR e o WPTR, com tudo o que a execução precisa dos registradores e o que ela muda neles. Assim ela não
+// toca no estado do dispositivo e pode rodar sem a trava dele.
+namespace
+{
+struct RingJob
+{
+    std::vector<Types::U32> words;
+    Types::U64 pageTable;
+    Types::U64 lastPageTable;
+    Types::U32 lastContext;
+    Types::U64 shadow;
+    Types::U64 saveAddress;
+    bool interrupt;
+    Types::U32 slot;
+    Types::U32 read;
+    Types::U32 write;
+    Types::U32 sequence;
+    Types::U32 dumped;
+    Types::U64 nanos;
+    GpuExec::Result result;
+};
+}
+
+// Com DM2Q_GPU_RING_THREAD=1 os quatro anéis executam numa thread própria, se os núcleos do guest têm cada um a sua (DM2Q_PARALLEL):
+// o guest segue rodando enquanto a GPU do host desenha. Os pedidos são atendidos na ordem em que o kernel os fez.
+//
+// A ordem que o guest vê num envio: pixels, carimbos (EndSubmission aplica as escritas do CP depois deles), cópia do RPTR na memória e,
+// já com a trava dos dispositivos, RPTR, status e IRQ (FinishRing). Uma preempção espera o que veio antes dela na fila.
+//
+// Têm de esperar a thread esvaziar (Gpu::Drain, ou SettleRing para quem tem a trava):
+//   - o começo do instantâneo e da carga: a RAM e o GIC são gravados antes da GPU;
+//   - Gpu::Shutdown, e com ele o reset da máquina: a memória é solta depois dos dispositivos;
+//   - CP_RB_BASE e RBBM_SW_RESET_CMD: o kernel vê o carimbo antes de FinishRing e pode religar a GPU nessa janela; o RPTR do anel
+//     velho cairia em cima do novo.
+// Não precisam: WPTR e preempção (entram na fila), a máscara e a limpeza da IRQ (o status só muda com a trava), a soltura de memória
+// pelo kernel (só depois do carimbo, e o backend não guarda ponteiro para a RAM entre envios) e o relógio parado (Machine::SystemIdle
+// espera a thread em vez de pular para o próximo prazo).
+static std::thread ringWorker;
+static std::mutex ringMutex;
+static std::condition_variable ringRequested;
+static std::condition_variable ringFinished;
+static std::deque<Types::U32> ringRequests; // 0: o WPTR andou; senão, o valor escrito em CP_CONTEXT_SWITCH_CNTL
+static std::mutex* ringDeviceLock;
+static std::atomic<bool> ringPending{false};
+static bool ringStopping;
+
+static void RingPageTable(void* opaque, Types::U64 ttbr0, Types::U32 contextIdr)
+{
+    RingJob& job = *static_cast<RingJob*>(opaque);
+
+    job.lastPageTable = ttbr0;
+    job.lastContext = contextIdr;
+    GpuMemory::EndLive();
+    GpuMemory::BeginLive(ttbr0);
+}
+
+static void RingInterrupt(void* opaque)
+{
+    static_cast<RingJob*>(opaque)->interrupt = true;
+}
+
+static void RingPseudoRegister(void* opaque, Types::U32 index, Types::U64 value)
+{
+    if (index == A6xx::PSEUDO_NON_SECURE_SAVE_ADDR) static_cast<RingJob*>(opaque)->saveAddress = value;
+}
+
+static bool TakeRing(RingJob& job)
+{
+    if (ringBusy || (gpuRegisters[A6xx::CP_SQE_CNTL] & 1u) == 0u) return false;
+
+    const Types::U64 base = GpuRegisterPair(A6xx::CP_RB_BASE);
+    const Types::U32 size = 2u << (gpuRegisters[A6xx::CP_RB_CNTL] & 0x3Fu);
+    const Types::U32 read = gpuRegisters[A6xx::CP_RB_RPTR];
+    const Types::U32 write = gpuRegisters[A6xx::CP_RB_WPTR];
+
+    if (base == 0ull || read == write) return false;
+
+    if (size > MAX_RING_DWORDS || read >= size || write >= size)
+    {
+        ++queueFaults;
+        LOG_WARN(Log::Category::Device, "gpu: ring at 0x%llx has size %u read %u write %u", static_cast<unsigned long long>(base), size,
+                 read, write);
+
+        return false;
+    }
+
+    ringBusy = true;
+    job.pageTable = CurrentPageTable();
+    job.lastPageTable = 0u;
+    job.interrupt = false;
+    job.saveAddress = 0u;
+    job.read = read;
+    job.write = write;
+    job.dumped = 0u;
+    job.result = {};
+    GpuMemory::BeginRingRecord();
+    GpuMemory::BeginLive(job.pageTable);
+
+    const GpuMemory::Space space = GpuMemory::LiveSpace();
+    const Types::U32 count = write > read ? write - read : size - read + write;
+    const Types::U32 tail = write > read ? count : size - read;
+
+    job.words.resize(count);
+
+    const bool readable = GpuMemory::Read(space, base + read * 4ull, job.words.data(), tail * 4ull) &&
+                          (tail == count || GpuMemory::Read(space, base, job.words.data() + tail, (count - tail) * 4ull));
+
+    if (!readable)
+    {
+        ++translationFailures;
+        LOG_WARN(Log::Category::Device, "gpu: ring at 0x%llx (read %u write %u) is not readable through page table 0x%llx",
+                 static_cast<unsigned long long>(base), read, write, static_cast<unsigned long long>(job.pageTable));
+        GpuMemory::EndLive();
+        ringBusy = false;
+
+        return false;
+    }
+
+    static const bool dumpRing = std::getenv("DM2Q_GPU_RING_DUMP") != nullptr;
+
+    for (Types::U32 index = 0; dumpRing && index < count; index += 8u)
+    {
+        char text[128];
+        int used = 0;
+
+        for (Types::U32 word = index; word < count && word < index + 8u; ++word)
+        {
+            used += std::snprintf(text + used, sizeof(text) - static_cast<std::size_t>(used), " %08x", job.words[word]);
+        }
+
+        LOG_INFO(Log::Category::Device, "ringdump %u+%u:%s", read, index, text);
+    }
+
+    job.slot = RingSlot(base);
+    job.sequence = ++submissionsExecuted;
+    job.shadow = GpuRegisterPair(A6xx::CP_RB_RPTR_ADDR);
+
+    return true;
+}
+
+static void ExecuteRing(void* opaque)
+{
+    RingJob& job = *static_cast<RingJob*>(opaque);
+    const Types::U64 started = Clock::HostNanos();
+    const Types::U32 count = static_cast<Types::U32>(job.words.size());
+    const GpuMemory::Space space = GpuMemory::LiveSpace();
+    const GpuExec::RingHooks hooks = { &job, RingPageTable, RingInterrupt, RingPseudoRegister, job.pageTable };
+
+    ApplyRecordingRequest();
+
+    if (executionEnabled) job.result = GpuExec::ExecuteRing(job.slot, space, job.words.data(), count, job.sequence, hooks);
+
+    job.nanos = Clock::HostNanos() - started;
+    GpuMemory::EndRingRecord({ job.pageTable, job.slot, job.sequence, count, Surface::GuestBankConfig().highestBankBit, job.result.draws,
+                               static_cast<Types::U32>(job.nanos / 1000u) }, job.words.data());
+
+    if (job.shadow != 0ull && !GpuMemory::Write32(space, job.shadow, job.write)) ReportTranslationFailure("ring read pointer", job.shadow);
+
+    job.dumped = GpuDump::Flush(space, job.sequence, job.slot);
+    GpuMemory::EndLive();
+}
+
+static void FinishRing(const RingJob& job)
+{
+    static Types::U32 tablesLogged = 0;
+
+    if (job.lastPageTable != 0ull)
+    {
+        const Types::U32 bank = KgslSmmu::FindContextBank(KgslSmmu::STREAM_GFX3D_USER);
+
+        if (tablesLogged < 8u)
+        {
+            ++tablesLogged;
+
+            LOG_INFO(Log::Category::Device, "gpu: page table 0x%llx context 0x%x (bank %u tcr 0x%x sctlr 0x%x, was 0x%llx, upper 0x%llx)",
+                     static_cast<unsigned long long>(job.lastPageTable), job.lastContext, bank, KgslSmmu::ContextBankTcr(bank),
+                     KgslSmmu::ContextBankSctlr(bank), static_cast<unsigned long long>(KgslSmmu::ContextBankTtbr0(bank)),
+                     static_cast<unsigned long long>(KgslSmmu::ContextBankTtbr1(bank)));
+        }
+
+        KgslSmmu::SetContextBankTtbr0(bank, job.lastPageTable);
+    }
+
+    if (job.saveAddress != 0ull) SetGpuRegisterPair(A6xx::SHADOW_SAVE_ADDR, job.saveAddress);
+    if (job.interrupt) gpuRegisters[A6xx::RBBM_INT_0_STATUS] |= A6xx::INT_CP_CACHE_FLUSH_TS;
+
+    gpuRegisters[A6xx::CP_RB_RPTR] = job.write;
+    ringBusy = false;
+    ++submissionsRetired;
+
+    const GpuExec::Result& result = job.result;
+    Types::U32 issues = 0;
+
+    for (Types::U32 kind = 0; kind < GpuExec::ISSUE_COUNT; ++kind) issues += result.issues[kind];
+
+    const bool notable = ringRuns < RING_LOG_LIMIT || issues != 0u || job.nanos >= SLOW_SUBMISSION_NANOS;
+
+    ++ringRuns;
+
+    LOG_AT(Log::Category::Device, notable ? Log::Level::Info : Log::Level::Debug,
+           "gpu: ring %u run %u: dwords %u [%u..%u) packets %u draws %u dispatches %u resolves %u blits %u memory writes %u issues %u dumped %u "
+           "in %.2f ms (draws completed %llu failed %llu, resolve refusals %llu, surface refusals %llu, page faults %llu)",
+           job.slot, job.sequence, static_cast<Types::U32>(job.words.size()), job.read, job.write, result.packets, result.draws, result.dispatches,
+           result.resolves, result.blits, result.memoryWrites, issues, job.dumped, static_cast<double>(job.nanos) / 1e6,
+           static_cast<unsigned long long>(GpuDraw::Totals().completed), static_cast<unsigned long long>(GpuDraw::Totals().failed),
+           static_cast<unsigned long long>(GpuResolve::Totals().refused), static_cast<unsigned long long>(GpuSurface::Refusals()),
+           static_cast<unsigned long long>(GpuMemory::LiveFaults()));
+
+    UpdateRbbmInterrupt();
+}
+
+static void RunRing()
+{
+    static RingJob job;
+
+    if (!TakeRing(job)) return;
+
+    GpuMetal::RunOnDevice(ExecuteRing, &job);
+    FinishRing(job);
+}
+
+// Troca de ringbuffer pedida pelo kernel (CP_CONTEXT_SWITCH_CNTL). O anel que sai já está parado entre dois envios, então basta
+// guardar os ponteiros dele no registro de preempção, carregar os do anel que entra e avisar com CP_SW.
+static void SwitchRing(Types::U32 control)
+{
+    GpuMemory::BeginLive(CurrentPageTable());
+
+    const GpuMemory::Space space = GpuMemory::LiveSpace();
+    const Types::U64 save = GpuRegisterPair(A6xx::SHADOW_SAVE_ADDR);
+    const Types::U64 restore = GpuRegisterPair(A6xx::CP_CONTEXT_SWITCH_RESTORE_ADDR);
+    const Types::U64 smmuInfo = GpuRegisterPair(A6xx::CP_CONTEXT_SWITCH_SMMU_INFO);
+    Types::U32 magic = 0;
+    Types::U32 next[3] = {};
+    Types::U64 shadow = 0;
+    Types::U64 base = 0;
+    Types::U64 ttbr0 = 0;
+    Types::U32 smmuMagic = 0;
+
+    const bool loaded = restore != 0ull && GpuMemory::Read32(space, restore, magic) && magic == A6xx::RECORD_MAGIC &&
+                        GpuMemory::Read(space, restore + A6xx::RECORD_CNTL, next, sizeof(next)) &&
+                        GpuMemory::Read(space, restore + A6xx::RECORD_RPTR_ADDR, &shadow, 8ull) &&
+                        GpuMemory::Read(space, restore + A6xx::RECORD_RBASE, &base, 8ull);
+
+    if (!loaded)
+    {
+        LOG_WARN(Log::Category::Device, "gpu: preemption record at 0x%llx is unusable (magic 0x%x)",
+                 static_cast<unsigned long long>(restore), magic);
+        GpuMemory::EndLive();
+
+        return; // o bit 0 continua ligado, e o kernel vê a preempção que não terminou
+    }
+
+    if (save != 0ull)
+    {
+        const Types::U32 current[3] = { gpuRegisters[A6xx::CP_RB_CNTL], gpuRegisters[A6xx::CP_RB_RPTR], gpuRegisters[A6xx::CP_RB_WPTR] };
+
+        if (!GpuMemory::Write(space, save + A6xx::RECORD_CNTL, current, sizeof(current))) ReportTranslationFailure("preemption save", save);
+    }
+
+    if (smmuInfo != 0ull && GpuMemory::Read32(space, smmuInfo, smmuMagic) && smmuMagic == A6xx::SMMU_INFO_MAGIC &&
+        GpuMemory::Read(space, smmuInfo + A6xx::SMMU_INFO_TTBR0, &ttbr0, 8ull) && ttbr0 != 0ull)
+    {
+        KgslSmmu::SetContextBankTtbr0(KgslSmmu::FindContextBank(KgslSmmu::STREAM_GFX3D_USER), ttbr0);
+    }
+
+    GpuMemory::EndLive();
+
+    gpuRegisters[A6xx::CP_RB_CNTL] = next[0];
+    gpuRegisters[A6xx::CP_RB_RPTR] = next[1];
+    gpuRegisters[A6xx::CP_RB_WPTR] = next[2];
+    SetGpuRegisterPair(A6xx::CP_RB_RPTR_ADDR, shadow);
+    SetGpuRegisterPair(A6xx::CP_RB_BASE, base);
+    SetGpuRegisterPair(A6xx::SHADOW_SAVE_ADDR, restore);
+    gpuRegisters[A6xx::CP_CONTEXT_SWITCH_CNTL] = control & ~1u;
+    gpuRegisters[A6xx::CP_CONTEXT_SWITCH_LEVEL_STATUS] = (control >> 6) & 3u;
+
+    if (++preemptions <= 8u)
+    {
+        LOG_INFO(Log::Category::Device, "gpu: preemption %u to the ring at 0x%llx (read %u write %u)", preemptions,
+                 static_cast<unsigned long long>(base), next[1], next[2]);
+    }
+
+    RaiseRbbm(A6xx::INT_CP_SW);
+}
+
+static void RingWorkerLoop()
+{
+    static RingJob job;
+
+    HostOs::ConfigureThread("gpu-ring", HostOs::ThreadClass::UserInteractive);
+
+    const auto drain = [] {
+        while (true)
+        {
+            {
+                std::lock_guard<std::mutex> device(*ringDeviceLock);
+
+                if (!TakeRing(job)) return;
+            }
+
+            GpuMetal::RunOnDevice(ExecuteRing, &job);
+
+            std::lock_guard<std::mutex> device(*ringDeviceLock);
+
+            FinishRing(job);
+        }
+    };
+
+    std::unique_lock<std::mutex> lock(ringMutex);
+
+    while (true)
+    {
+        ringRequested.wait(lock, [] { return ringStopping || !ringRequests.empty(); });
+
+        if (ringStopping) return;
+
+        const Types::U32 request = ringRequests.front();
+
+        ringRequests.pop_front();
+        lock.unlock();
+        drain();
+
+        if (request != 0u)
+        {
+            {
+                std::lock_guard<std::mutex> device(*ringDeviceLock);
+
+                SwitchRing(request);
+            }
+
+            drain();
+        }
+
+        lock.lock();
+
+        if (!ringRequests.empty()) continue;
+
+        ringPending.store(false, std::memory_order_release);
+        ringFinished.notify_all();
+    }
+}
+
+// Quem chama tem a trava dos dispositivos, se houver uma.
+static void RequestRing(Types::U32 request)
+{
+    static const bool threaded = std::getenv(Gpu::RING_THREAD_ENV) != nullptr;
+    std::mutex* device = Mmu::ThreadDeviceLock();
+
+    GpuExec::SetCounterFloor(Clock::CounterValue());
+
+    if (!threaded || device == nullptr || GpuDump::Enabled())
+    {
+        RunRing();
+        if (request == 0u) return;
+        SwitchRing(request);
+        RunRing();
+
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(ringMutex);
+
+    ringDeviceLock = device;
+    ringRequests.push_back(request);
+    ringPending.store(true, std::memory_order_release);
+
+    if (!ringWorker.joinable()) ringWorker = std::thread(RingWorkerLoop);
+
+    ringRequested.notify_one();
+}
+
+// O kernel mexe no anel por baixo (reset, partida): espera a thread terminar o que tem. Ela precisa da trava para isso.
+static void SettleRing()
+{
+    if (!ringPending.load(std::memory_order_acquire)) return;
+
+    std::mutex* device = Mmu::ThreadDeviceLock();
+
+    if (device != nullptr) device->unlock();
+
+    {
+        std::unique_lock<std::mutex> lock(ringMutex);
+
+        ringFinished.wait(lock, [] { return !ringPending.load(std::memory_order_acquire); });
+    }
+
+    if (device != nullptr) device->lock();
+}
+
+static bool GxAwake()
+{
+    return oobGpuHeld || (gmuRegisters[A6xx::GMU_PWR_COL_KEEPALIVE - Gpu::GMU_REGMAP_BASE_DWORD] & 1u) != 0u ||
+           (gmuRegisters[A6xx::GMU_PWR_COL_PREEMPT_KEEPALIVE - Gpu::GMU_REGMAP_BASE_DWORD] & 1u) != 0u;
+}
+
+static void WriteA6xxRegister(Types::U64 index, Types::U32 value)
+{
+    switch (index)
+    {
+        case A6xx::RBBM_INT_CLEAR_CMD:
+            gpuRegisters[A6xx::RBBM_INT_0_STATUS] &= ~value;
+            UpdateRbbmInterrupt();
+            break;
+        case A6xx::RBBM_INT_0_MASK:
+            UpdateRbbmInterrupt();
+            break;
+        case A6xx::RBBM_SW_RESET_CMD:
+            if ((value & 1u) == 0u) break;
+            SettleRing();
+            gpuRegisters[A6xx::CP_SQE_CNTL] = 0u;
+            gpuRegisters[A6xx::RBBM_INT_0_STATUS] = 0u;
+            UpdateRbbmInterrupt();
+            break;
+        case A6xx::CP_RB_BASE: // a6xx_rb_start: anel novo começa do zero
+            SettleRing();
+            gpuRegisters[A6xx::CP_RB_RPTR] = 0u;
+            gpuRegisters[A6xx::CP_RB_WPTR] = 0u;
+            break;
+        case A6xx::CP_RB_WPTR:
+            RequestRing(0u);
+            break;
+        case A6xx::CP_CONTEXT_SWITCH_CNTL:
+            if ((value & 1u) != 0u) RequestRing(value);
+            break;
+        case A6xx::RB_NC_MODE_CNTL:
+            Surface::SetHighestBankBit(A6xx::HighestBankBit(value));
+            LOG_INFO(Log::Category::Device, "gpu: rb nc mode 0x%x, highest bank bit %u", value, A6xx::HighestBankBit(value));
+            break;
+        default:
+            break;
+    }
+}
+#endif
 
 static Types::U64 GpuRegisterRead(void* context, Types::U64 offset, Types::AccessSize size, Types::Status& status)
 {
@@ -1169,7 +1705,7 @@ static Types::U64 GpuRegisterRead(void* context, Types::U64 offset, Types::Acces
     if (offset == GpuOffset(Gpu::GPU_GBIF_HALT_ACK)) return MaskToWidth(Gpu::GBIF_HALT_ACK_VALUE, width);
     if (offset == GpuOffset(Gpu::GPU_RBBM_STATUS)) return MaskToWidth(Gpu::RBBM_STATUS_IDLE, width);
 
-    return MaskToWidth(gpuRegisters[index], width);
+    return LoadLanes(gpuRegisters, Gpu::GPU_REGISTER_WORDS, offset, width);
 }
 
 static void GpuRegisterWrite(void* context, Types::U64 offset, Types::U64 value, Types::AccessSize size,
@@ -1181,7 +1717,13 @@ static void GpuRegisterWrite(void* context, Types::U64 offset, Types::U64 value,
 
     if (index >= Gpu::GPU_REGISTER_WORDS) return;
 
-    gpuRegisters[index] = static_cast<Types::U32>(value);
+    const Types::U32 word = StoreLanes(gpuRegisters, Gpu::GPU_REGISTER_WORDS, offset, value, AccessWidth(size));
+
+#if defined(DM2Q_SOC_YUPIK)
+    WriteA6xxRegister(index, word);
+#else
+    static_cast<void>(word);
+#endif
 }
 
 static Types::U64 GmuRegisterRead(void* context, Types::U64 offset, Types::AccessSize size, Types::Status& status)
@@ -1203,6 +1745,16 @@ static Types::U64 GmuRegisterRead(void* context, Types::U64 offset, Types::Acces
     if (offset == GmuOffset(Gpu::GMU_AO_HOST_INTERRUPT_STATUS)) return 0ull;
     if (offset == GmuOffset(Gpu::GMU_AO_AHB_FENCE_CTRL)) return 0ull;
 
+#if defined(DM2Q_SOC_YUPIK)
+    if (offset == GmuOffset(A6xx::GMU_AHB_FENCE_STATUS)) return 0ull; // nenhuma escrita se perde: não há IFPC de verdade
+    if (offset == GmuOffset(A6xx::GMU_RBBM_INT_UNMASKED_STATUS)) return MaskToWidth(gpuRegisters[A6xx::RBBM_INT_0_STATUS], width);
+    if (offset == GmuOffset(Gpu::GMU_GFX_PWR_CLK_STATUS)) return MaskToWidth(GxAwake() ? 0u : A6xx::GFX_PWR_CLK_OFF, width);
+    if (offset == GmuOffset(Gpu::GMU_RPMH_POWER_STATE))
+    {
+        return MaskToWidth(GxAwake() ? Gpu::RPMH_STATE_ACTIVE : Gpu::RPMH_STATE_IFPC, width);
+    }
+#endif
+
     if (offset == GmuOffset(Gpu::GMU_GFX_PWR_CLK_STATUS))
     {
         return MaskToWidth(powerState == Gpu::RPMH_STATE_IFPC ? Gpu::GFX_PWR_CLK_OFF : 0u, width);
@@ -1222,20 +1774,19 @@ static Types::U64 GmuRegisterRead(void* context, Types::U64 offset, Types::Acces
 
     if (offset == GmuOffset(Gpu::GMU2HOST_INTR_INFO)) return MaskToWidth(gmu2hostInterrupt, width);
 
-    return MaskToWidth(gmuRegisters[index], width);
+    return LoadLanes(gmuRegisters, Gpu::GMU_REGISTER_WORDS, offset, width);
 }
 
 static void GmuRegisterWrite(void* context, Types::U64 offset, Types::U64 value, Types::AccessSize size,
                              Types::Status& status)
 {
     const Types::U64 index = offset / 4ull;
-    const Types::U32 word = static_cast<Types::U32>(value);
 
     status = Types::Status::Ok;
 
     if (index >= Gpu::GMU_REGISTER_WORDS) return;
 
-    gmuRegisters[index] = word;
+    const Types::U32 word = StoreLanes(gmuRegisters, Gpu::GMU_REGISTER_WORDS, offset, value, AccessWidth(size));
 
     if (offset == GmuOffset(Gpu::GMU_HFI_QTBL_ADDR))
     {
@@ -1354,6 +1905,15 @@ static void ResetState()
 
     interruptAsserted = false;
 
+#if defined(DM2Q_SOC_YUPIK)
+    for (Types::U64& base : ringBases) base = 0ull;
+
+    ringBusy = false;
+    oobGpuHeld = false;
+    ringRuns = 0;
+    preemptions = 0;
+#endif
+
     queueTableIova = 0;
     gmu2hostInterrupt = 0;
     interruptMask = 0xFFFFFFFFu;
@@ -1405,6 +1965,12 @@ Types::Status Gpu::RegisterAll()
         LOG_WARN(Log::Category::Device, "gpu: no interrupt line available for the gmu host interface");
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    rbbmLine = Irq::Allocate(Gic::SPI_BASE + static_cast<Types::U32>(SocMap::GPU_RBBM_IRQ), "gpu-rbbm");
+
+    if (rbbmLine == Irq::INVALID_LINE) LOG_WARN(Log::Category::Device, "gpu: no interrupt line available for the command processor");
+#endif
+
     Types::Status status = RegisterRegion(SocMap::GPU_BASE, SocMap::GPU_SIZE, GpuRegisterRead, GpuRegisterWrite,
                                           "adreno-gpu");
     if (!Types::IsOk(status)) return status;
@@ -1430,6 +1996,10 @@ Types::Status Gpu::RegisterAll()
 
     if (executionEnabled)
     {
+#if defined(DM2Q_SOC_YUPIK)
+        // O anel do a6xx roda na thread que escreve o WPTR, sem o trabalhador que ligaria os ajudantes (Gpu::StartWorker).
+        GpuBands::Start();
+#endif
         GpuMemory::OpenRecordingFromEnvironment();
 
         if (GpuDump::ConfigureFromEnvironment())
@@ -1644,8 +2214,29 @@ void Gpu::ServiceCompletions()
     ReportState();
 }
 
+bool Gpu::AwaitRing(Types::U64 nanos)
+{
+#if defined(DM2Q_SOC_YUPIK)
+    if (!ringPending.load(std::memory_order_acquire)) return false;
+
+    std::unique_lock<std::mutex> lock(ringMutex);
+
+    ringFinished.wait_for(lock, std::chrono::nanoseconds(nanos), [] { return !ringPending.load(std::memory_order_acquire); });
+
+    return true;
+#else
+    static_cast<void>(nanos);
+
+    return false;
+#endif
+}
+
 void Gpu::Drain()
 {
+#if defined(DM2Q_SOC_YUPIK)
+    while (Gpu::AwaitRing(1000000000ull)) {}
+#endif
+
     if (!workerActive.load()) return;
 
     {
@@ -1662,6 +2253,23 @@ void Gpu::Drain()
 void Gpu::Shutdown()
 {
     StopWorker();
+#if defined(DM2Q_SOC_YUPIK)
+    Gpu::Drain();
+
+    {
+        std::lock_guard<std::mutex> lock(ringMutex);
+
+        ringStopping = true;
+    }
+
+    ringRequested.notify_all();
+
+    if (ringWorker.joinable()) ringWorker.join();
+
+    ringStopping = false;
+#endif
+    GpuBands::Stop();
+    GpuMetal::ReportRefusals();
     GpuMetal::ReleaseGuestResources();
 
     if (interruptLine != Irq::INVALID_LINE) Irq::SetLevel(interruptLine, false);
@@ -1876,6 +2484,14 @@ bool Gpu::RestoreState(const Gpu::SavedState& saved)
     }
 
     UpdateInterrupt();
+
+#if defined(DM2Q_SOC_YUPIK)
+    oobGpuHeld = powerState == Gpu::RPMH_STATE_ACTIVE;
+
+    if (gpuRegisters[A6xx::RB_NC_MODE_CNTL] != 0u) Surface::SetHighestBankBit(A6xx::HighestBankBit(gpuRegisters[A6xx::RB_NC_MODE_CNTL]));
+
+    UpdateRbbmInterrupt();
+#endif
 
     return true;
 }

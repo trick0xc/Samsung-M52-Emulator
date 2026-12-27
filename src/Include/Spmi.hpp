@@ -16,6 +16,34 @@ namespace Spmi
 
     static constexpr Types::U32 VERSION_V5 = 0x50000000u;
     static constexpr Types::U32 VERSION_V7 = 0x70010000u;
+    // Valor que o árbitro do SM7325 entrega: "PMIC arbiter version v5 (0x50020000)" no log de boot público de um
+    // Yupik QRD (o SM8350 dá o mesmo). O do M52 não foi medido (o dmesg do aparelho começa nos 85 s).
+    static constexpr Types::U32 VERSION_V5_YUPIK = 0x50020000u;
+
+    // Árbitro v5 (perfil yupik). Offsets tirados da desmontagem do spmi-pmic-arb do kernel do M52
+    // (5.4.233-qgki, tabela de ops "v5"), não do upstream:
+    //   versão          readl(core + 0); <= 0x2000ffff é v1, depois só o nibble alto conta (>= 5 é v5)
+    //   mapa de APID    core + 0x900 + 4n, enquanto o offset couber na janela core (0x1100 -> 512 APIDs);
+    //                   PPID nos bits 19:8, bit 24 = dono da IRQ
+    //   dono            cnfg + 0x700 + 4n, & 7; escrita só sai se o dono for o EE do nó (qcom,ee = 0)
+    //   canal RW        chnls + 0x10000 * apid (CMD 0, STATUS 8, WDATA 0x10/0x14), escritas
+    //   observador      obsrvr + 0x10000 * ee + 0x80 * apid (CMD 0, STATUS 8, RDATA 0x18/0x1C), leituras
+    //   PIC             chnls + 0x10000 * apid + 0x100 (ACC_ENABLE) / 0x104 (STATUS) / 0x108 (CLEAR)
+    //   acumulador      intr + 0x10000 * ee + 4 * palavra
+    //   STATUS          bit 0 DONE, 1 FAILURE, 2 DENIED, 3 DROPPED; 1000 voltas de 1 us até dar -ETIMEDOUT
+    static constexpr Types::U32 V5_MAX_APIDS = 512;
+    static constexpr Types::U64 V5_CORE_VERSION = 0x0ull;
+    static constexpr Types::U64 V5_CORE_APID_MAP = 0x900ull;
+    static constexpr Types::U64 V5_CNFG_OWNER = 0x700ull;
+    static constexpr Types::U32 V5_OWNER_MASK = 0x7u;
+    static constexpr Types::U64 V5_CHNL_STRIDE = 0x10000ull;
+    static constexpr Types::U64 V5_OBSRVR_EE_STRIDE = 0x10000ull;
+    static constexpr Types::U64 V5_OBSRVR_APID_STRIDE = 0x80ull;
+    static constexpr Types::U64 V5_INTR_EE_STRIDE = 0x10000ull;
+    static constexpr Types::U32 V5_APPS_EE = 0;
+    // Escravo ausente: o barramento não reconhece a transação e o árbitro conclui com DONE|FAILURE (-EIO no kernel),
+    // como o pmr735a@4 do Yupik QRD ("read ... failed", probe -5).
+    static constexpr Types::U32 V5_ABSENT_SLAVE_STATUS = (1u << 0) | (1u << 1);
 
     static constexpr Types::U64 REG_VERSION = 0x0000ull;
     static constexpr Types::U64 REG_FEATURES = 0x0004ull;
@@ -118,7 +146,16 @@ namespace Spmi
     static constexpr Types::U8 GPIO_BANK_BASE_LOW = 0x88;
     static constexpr Types::U8 GPIO_BANK_BASE_HIGH = 0xB8;
     static constexpr Types::U8 GPIO_TYPE_VALUE = 0x10;
+#if defined(DM2Q_SOC_YUPIK)
+    // O pinctrl-spmi-gpio do kernel do M52 só aceita os subtipos 0x01, 0x05, 0x09, 0x0D, 0x10 e 0x11 (tabela de saltos
+    // indexada por subtipo-1); o 0x12 (LV_VIN2) do SM8550 dá "unknown GPIO type" e a probe não vincula. O subtipo de
+    // cada banco fica em GPIO_BANKS (Spmi.cpp).
+    static constexpr Types::U8 GPIO_SUBTYPE_LV = 0x10;
+    static constexpr Types::U8 GPIO_SUBTYPE_MV = 0x11;
+    static constexpr Types::U8 GPIO_SUBTYPE_VALUE = GPIO_SUBTYPE_LV;
+#else
     static constexpr Types::U8 GPIO_SUBTYPE_VALUE = 0x12;
+#endif
 
     static constexpr Types::U8 ADC_SDAM0 = 0x90;
     static constexpr Types::U8 ADC_SDAM1 = 0x91;
@@ -139,6 +176,37 @@ namespace Spmi
     static constexpr Types::U8 ADC_CONV_REQ = 0xE5;
     static constexpr Types::U8 ADC_CONV_REQ_REQ = 1u << 0;
     static constexpr Types::U32 ADC_IRQ_EOC = 1;
+
+#if defined(DM2Q_SOC_YUPIK)
+    // vadc@3100 do PMK8350 (qcom,spmi-adc7, SID 0 periférico 0x31): registradores do adc7_do_conversion do kernel 5.4.
+    // O pedido de conversão vai em CONV_REQ (bit 7); o término chega pela IRQ do periférico (hwirq 0, "eoc-int-en-set",
+    // dtb <0 0x31 0 1>), que o adc5_isr só usa para completar a completion da espera (504 ms de timeout sem ela).
+    static constexpr Types::U8 ADC7_PERIPH = 0x31;
+    static constexpr Types::U8 ADC7_STATUS1 = 0x08;
+    static constexpr Types::U8 ADC7_STATUS1_EOC = 1u << 0;
+    static constexpr Types::U8 ADC7_CFG_SID = 0x42;
+    static constexpr Types::U8 ADC7_CFG_CHAN = 0x44;
+    static constexpr Types::U8 ADC7_CONV_REQ = 0x47;
+    static constexpr Types::U8 ADC7_CONV_REQ_START = 1u << 7;
+    static constexpr Types::U8 ADC7_DATA0 = 0x50;
+    static constexpr Types::U8 ADC7_DATA1 = 0x51;
+    static constexpr Types::U32 ADC7_IRQ_EOC = 0;
+    static constexpr Types::U8 ADC7_CFG_SID_SHIFT = 4;
+    static constexpr Types::U8 ADC7_CFG_SID_MASK = 0x0F;
+
+    static constexpr Types::U16 ADC7_CODE_REF_GND = 0x0000;
+    static constexpr Types::U16 ADC7_CODE_VREF_1P25 = 0x4B43;
+    static constexpr Types::U16 ADC7_CODE_DIE_TEMP = 0x254E;
+    static constexpr Types::U16 ADC7_CODE_XO_THERM = 0x1CCF;
+    static constexpr Types::U16 ADC7_CODE_THERM = 0x2000;
+    static constexpr Types::U16 ADC7_CODE_VPH_PWR = 0x4F46;
+    static constexpr Types::U8 ADC7_CHAN_REF_GND = 0x00;
+    static constexpr Types::U8 ADC7_CHAN_VREF_1P25 = 0x01;
+    static constexpr Types::U8 ADC7_CHAN_DIE_TEMP = 0x03;
+    static constexpr Types::U8 ADC7_CHAN_XO_THERM = 0x44;
+    static constexpr Types::U8 ADC7_CHAN_VPH_PWR = 0x8E;
+    static constexpr Types::U32 ADC7_SID_PM7325 = 1;
+#endif
 
     static constexpr Types::U8 ADC_SID_PMK8550 = 0;
     static constexpr Types::U8 ADC_SID_PM8550 = 1;
@@ -249,7 +317,14 @@ namespace Spmi
     static constexpr Types::U32 ADC_CHANNEL_COUNT = sizeof(ADC_CHANNELS) / sizeof(ADC_CHANNELS[0]);
 
     static constexpr Types::U8 SDAM_REG_SIZE = 0x44;
+#if defined(DM2Q_SOC_YUPIK)
+    // O qcom-spmi-sdam do M52 faz tamanho = SDAM_SIZE * 32 e aceita dados de 0x40 a 0x40+tamanho-1, mais 0xE5/0xE6
+    // (gatilhos do PBS) à parte. 4 blocos = 128 bytes: é o "SDAM base=0x.. size=128" dos logs de boot públicos de um
+    // Yupik QRD e de um SM8350 (mesmo PMK8350). No M52 não foi medido (sem nvmem no sysfs, dmesg começa nos 85 s).
+    static constexpr Types::U8 SDAM_SIZE_BLOCKS = 4;
+#else
     static constexpr Types::U8 SDAM_SIZE_BLOCKS = 6;
+#endif
     static constexpr Types::U8 SDAM_REG_PUSH_PTR = 0x46;
     static constexpr Types::U8 SDAM_FIFO_DATA_START = 0x4B;
 
@@ -257,7 +332,12 @@ namespace Spmi
     static constexpr Types::U8 RTC_CTRL = 0x46;
     static constexpr Types::U8 RTC_READ = 0x48;
     static constexpr Types::U8 RTC_ENABLE = 0x80;
+#if defined(DM2Q_SOC_YUPIK)
+    // O kernel do M52 usa o contador como tempo Unix. Na partida o rtc_hctosys da Samsung põe sempre o ano 2021; a rede acerta.
+    static constexpr Types::U64 RTC_POWER_ON_EPOCH = 0;
+#else
     static constexpr Types::U64 RTC_POWER_ON_EPOCH = 1577836800;
+#endif
 
     static constexpr Types::U8 REVID_PERIPH = 0x01;
     static constexpr Types::U8 PMIC_TYPE_VALUE = 0x51;
@@ -277,23 +357,47 @@ namespace Spmi
     {
         Types::U8 sid;
         Types::U8 subtype;
+        Types::U8 major;
+        Types::U8 minor;
     };
+
+    static constexpr Types::U8 REVID_REV2 = 0x01;
+    static constexpr Types::U8 REVID_REV3_MINOR = 0x02;
+    static constexpr Types::U8 REVID_REV4_MAJOR = 0x03;
+
+#if defined(DM2Q_SOC_YUPIK)
+    // PMICs presentes no M52. O kernel do M52 não consome o subtipo: a tabela do qcom-spmi-pmic termina no pm8005 e
+    // só serve a um dev_dbg. Medidos: o subtipo do PMK8350 (0x2F, pmic_model 0x1002F no socinfo do aparelho) e as
+    // revisões PMK8350 2.0, PM7325 1.0 e PM8350C 2.2 (log do XBL). PM8350C = 0x31 é o índice do modelo no socinfo
+    // do kernel (inferido igual ao REVID, como nos pares conferidos); o do PM7325 não foi encontrado e fica 0.
+    // O pmr735a@4 da dtb não existe nesta placa e fica fora desta lista (ver BOARD_PPIDS em Spmi.cpp).
+    static constexpr Types::U8 PMIC_SUBTYPE_PMK8350 = 0x2F;
+    static constexpr Types::U8 PMIC_SUBTYPE_PM8350C = 0x31;
+    static constexpr Types::U8 PMIC_SUBTYPE_UNMEASURED = 0x00;
 
     static constexpr SlaveModel SLAVE_MODELS[] =
     {
-        { 0x0, PMIC_SUBTYPE_PMK8550 },
-        { 0x1, PMIC_SUBTYPE_PM8550 },
-        { 0x2, PMIC_SUBTYPE_PM8550VS },
-        { 0x3, PMIC_SUBTYPE_PM8550VS },
-        { 0x4, PMIC_SUBTYPE_PM8550VS },
-        { 0x5, PMIC_SUBTYPE_PM8550VE },
-        { 0x6, PMIC_SUBTYPE_PM8550VS },
-        { 0x7, PMIC_SUBTYPE_PM8550B },
-        { 0xA, PMIC_SUBTYPE_PMR735D },
-        { 0xB, PMIC_SUBTYPE_PMR735D },
-        { 0xC, PMIC_SUBTYPE_PM8010 },
-        { 0xD, PMIC_SUBTYPE_PM8010 },
+        { 0x0, PMIC_SUBTYPE_PMK8350, 2, 0 },
+        { 0x1, PMIC_SUBTYPE_UNMEASURED, 1, 0 },
+        { 0x2, PMIC_SUBTYPE_PM8350C, 2, 2 },
     };
+#else
+    static constexpr SlaveModel SLAVE_MODELS[] =
+    {
+        { 0x0, PMIC_SUBTYPE_PMK8550, 2, 1 },
+        { 0x1, PMIC_SUBTYPE_PM8550, 2, 1 },
+        { 0x2, PMIC_SUBTYPE_PM8550VS, 2, 1 },
+        { 0x3, PMIC_SUBTYPE_PM8550VS, 2, 1 },
+        { 0x4, PMIC_SUBTYPE_PM8550VS, 2, 1 },
+        { 0x5, PMIC_SUBTYPE_PM8550VE, 2, 1 },
+        { 0x6, PMIC_SUBTYPE_PM8550VS, 2, 1 },
+        { 0x7, PMIC_SUBTYPE_PM8550B, 2, 1 },
+        { 0xA, PMIC_SUBTYPE_PMR735D, 2, 1 },
+        { 0xB, PMIC_SUBTYPE_PMR735D, 2, 1 },
+        { 0xC, PMIC_SUBTYPE_PM8010, 2, 1 },
+        { 0xD, PMIC_SUBTYPE_PM8010, 2, 1 },
+    };
+#endif
 
     struct Config
     {
@@ -328,6 +432,8 @@ namespace Spmi
     void SetPowerKey(bool pressed);
     void SetVolumeDownKey(bool pressed);
     void SetVolumeUpKey(bool pressed);
+    // Lets go of the keys whose release came before the guest had looked at them. Called between slices.
+    void PollKeys();
 
     Types::U32 AccumulatorEnable(Types::U32 apid);
     Types::U32 AccumulatorStatus(Types::U32 apid);

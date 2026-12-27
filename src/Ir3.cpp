@@ -1343,17 +1343,19 @@ static void ExecuteCat3(Ctx& c, const Inst& inst, U64 mask)
             case Op::SelF16:
             case Op::SelF32:
                 ForLanes(mask, [&](U32 lane) {
+                    // The first source wins when the condition is >= 0: drivers pair it with "cmps; add.s -1", 0 for true and -1 (a NaN
+                    // for the float forms) for false.
                     bool positive = false;
 
                     if (op == Op::SelF16 || op == Op::SelF32)
                     {
-                        positive = ReadFloat(c, inst.src[1], lane, repeat, full) > 0.0;
+                        positive = ReadFloat(c, inst.src[1], lane, repeat, full) >= 0.0;
                     }
                     else
                     {
                         const U32 condition = ReadInt(c, inst.src[1], lane, repeat, full, CLS_ABSNEG_S);
 
-                        positive = full ? static_cast<I32>(condition) > 0 : static_cast<Types::I16>(condition & 0xffffu) > 0;
+                        positive = full ? static_cast<I32>(condition) >= 0 : static_cast<Types::I16>(condition & 0xffffu) >= 0;
                     }
 
                     const Operand& chosen = positive ? inst.src[0] : inst.src[2];
@@ -2626,7 +2628,8 @@ static SourceClass Cat3Class(Op op, U32 slot)
     if (op == Op::MadF32 || op == Op::MadF16) return CLS_FLOAT;
     if (op == Op::SadS16 || op == Op::SadS32) return slot == 1u ? CLS_ABSNEG_S : CLS_INT;
     if ((op == Op::SelS16 || op == Op::SelS32) && slot == 1u) return CLS_ABSNEG_S;
-    if ((op == Op::SelF16 || op == Op::SelF32) && slot == 1u) return CLS_FLOAT;
+    // Float selects take float sources: a half one demotes a 32-bit constant instead of keeping its low bits.
+    if (op == Op::SelF16 || op == Op::SelF32) return CLS_FLOAT;
 
     return CLS_INT;
 }

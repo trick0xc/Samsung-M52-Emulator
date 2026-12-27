@@ -30,6 +30,18 @@ namespace Kdp
         Types::U32 userNamespaceOffset;
     };
 
+    // How many u32 fields of NamespaceLayout the board's kernel passes with the mount layout command
+    // (0x10). The S23's 5.15 kernel passes seven; the M52's 5.4 kernel passes the first six, with the
+    // same meaning (mnt_root, mnt_sb and mnt_flags at data, superblock and flags), and no user
+    // namespace offset.
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr Types::U32 NAMESPACE_LAYOUT_FIELDS = 6;
+#else
+    static constexpr Types::U32 NAMESPACE_LAYOUT_FIELDS = 7;
+#endif
+    static constexpr bool NAMESPACE_HAS_USER_NAMESPACE = NAMESPACE_LAYOUT_FIELDS >= 7;
+    static_assert(NAMESPACE_LAYOUT_FIELDS * 4 <= sizeof(NamespaceLayout), "layout descriptor larger than NamespaceLayout");
+
     static constexpr Types::U32 MAX_SLAB_PAGES = 8192;
 
     struct SlabPage

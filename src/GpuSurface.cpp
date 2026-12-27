@@ -26,12 +26,42 @@ static Types::Status AccessWrite(void* context, Types::U64 address, const void* 
     return GpuMemory::Write(*space, address, source, length) ? Types::Status::Ok : Types::Status::Unmapped;
 }
 
+static Types::U8* PageAt(const GpuMemory::Space* space, Types::U64 address, Types::U64 length, bool write)
+{
+    const Types::U64 offset = address & GpuMemory::PAGE_OFFSET_MASK;
+
+    if (offset + length > GpuMemory::PAGE_BYTES) return nullptr;
+
+    Types::U8* page = space->page(space->opaque, address - offset, write);
+
+    return page != nullptr ? page + offset : nullptr;
+}
+
+static const Types::U8* AccessMap(void* context, Types::U64 address, Types::U64 length)
+{
+    return PageAt(static_cast<const GpuMemory::Space*>(context), address, length, false);
+}
+
+static Types::U8* AccessMapWrite(void* context, Types::U64 address, Types::U64 length)
+{
+    static thread_local Types::U64 lastPage = ~0ull;
+    const Types::U64 page = address & ~GpuMemory::PAGE_OFFSET_MASK;
+
+    // Uma vez por página basta para a geração mudar; por bloco, as faixas paralelas disputariam a mesma linha de cache.
+    if (page != lastPage) GpuMemory::NoteWrite();
+    lastPage = page;
+
+    return PageAt(static_cast<const GpuMemory::Space*>(context), address, length, true);
+}
+
 Surface::Access GpuSurface::AccessFor(const GpuMemory::Space* space)
 {
-    Surface::Access access;
+    Surface::Access access = {};
     access.read = AccessRead;
     access.write = AccessWrite;
     access.context = const_cast<GpuMemory::Space*>(space);
+    access.map = AccessMap;
+    access.mapWrite = AccessMapWrite;
 
     return access;
 }
@@ -52,7 +82,7 @@ GpuSurface::Target GpuSurface::SystemTarget(Types::U32 format, Types::U32 tileMo
     target.desc.height = height;
     target.desc.samples = 1u << (samplesField & 3u);
     target.desc.swap = swap;
-    target.desc.bank = Surface::A740_BANK_CONFIG;
+    target.desc.bank = Surface::GuestBankConfig();
     target.gmem = false;
 
     return target;
@@ -70,7 +100,7 @@ GpuSurface::Target GpuSurface::GmemTarget(Types::U32 format, Types::U32 offset, 
     target.desc.height = binHeight;
     target.desc.samples = 1u;
     target.desc.swap = 0u;
-    target.desc.bank = Surface::A740_BANK_CONFIG;
+    target.desc.bank = Surface::GuestBankConfig();
     target.gmem = true;
 
     return target;

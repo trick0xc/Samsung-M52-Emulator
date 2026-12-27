@@ -54,6 +54,7 @@ bool Arm32Internal::ExecuteArm(Arm32Internal::Context& context, Types::U32 instr
         state.cpsr = (state.cpsr & ~mask) | (state.r[rm] & mask);
         return true;
     }
+    if (ExecuteDspArm(context, instruction)) return true;
     if ((instruction & 0x0FFFFFF0) == 0x012FFF10 || (instruction & 0x0FFFFFF0) == 0x012FFF30)
     {
         const Types::U32 target = ReadRegister(context, rm);
@@ -193,6 +194,8 @@ bool Arm32Internal::ExecuteArm(Arm32Internal::Context& context, Types::U32 instr
             if (rn == 15 || rm == 15 || rd != 15 || bytes == 8) return false;
             std::atomic_thread_fence(std::memory_order_release);
             Store(context, state.r[rn], bytes, state.r[rm]);
+            // STL is also ordered before every later LDA, which only a full barrier behind the store gives.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             return true;
         }
         if (rn == 15 || rd == 15 || rm == 15 || rd == rn || rd == rm ||

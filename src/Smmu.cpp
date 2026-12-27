@@ -26,7 +26,8 @@ static constexpr Types::U32 ID2_VALUE = Smmu::ID2_VMID16 | Smmu::ID2_PTFS_64K | 
                                         Smmu::ID2_PTFS_4K | (Smmu::ID2_SIZE_48_BIT << 8) |
                                         (Smmu::ID2_SIZE_48_BIT << 4) | Smmu::ID2_SIZE_48_BIT;
 
-static_assert(Smmu::CONTEXT_BANK_COUNT <= 96u, "the devicetree supplies 96 context interrupts");
+static_assert(Smmu::CONTEXT_BANK_COUNT <= Smmu::DT_CONTEXT_INTERRUPTS,
+              "the kernel refuses an SMMU with more context banks than the devicetree has context interrupts");
 static_assert(2ull * Smmu::NUMPAGE * Smmu::PAGE_BYTES == SocMap::APPS_SMMU_SIZE,
               "NUMPAGENDXB must describe the mapped region size or the driver warns");
 static_assert(Smmu::CONTEXT_BANK_PAGE + Smmu::CONTEXT_BANK_COUNT <= SocMap::APPS_SMMU_SIZE / Smmu::PAGE_BYTES,

@@ -4739,6 +4739,21 @@ static bool Outstanding()
     return false;
 }
 
+// O a7xx entrega cada envio inteiro ao trabalhador, e Submit/Flush já cuidam da ordem.
+void GpuMetal::BeginSubmission(const GpuMemory::Space&, Types::U64) {}
+
+void GpuMetal::EndSubmission()
+{
+    GpuMetal::Flush();
+}
+
+void GpuMetal::SetActive(bool) {}
+
+void GpuMetal::RunOnDevice(void (*work)(void*), void* opaque)
+{
+    work(opaque);
+}
+
 bool GpuMetal::Pending()
 {
     return Outstanding();

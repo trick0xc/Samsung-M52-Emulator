@@ -1,7 +1,11 @@
 #include "Mmu.hpp"
 #include "Memory.hpp"
 #include "Mmio.hpp"
+#include "Aarch32.hpp"
+#include "Clock.hpp"
+#include "Exception.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <mutex>
@@ -65,6 +69,7 @@ static constexpr Types::U32 DFSC_PERMISSION_BASE = 0x0C;
 static constexpr Types::U32 TLBI_CRM_RANGE_INNER = 2;
 static constexpr Types::U32 TLBI_CRM_RANGE_OUTER = 5;
 static constexpr Types::U32 TLBI_CRM_RANGE_LOCAL = 6;
+static constexpr Types::U32 TLBI_CRM_LOCAL = 7;
 static constexpr Types::U32 TLBI_OP2_ASID = 2;
 static constexpr Types::U32 TLBI_OP2_VA = 1;
 static constexpr Types::U32 TLBI_OP2_VAA = 3;
@@ -112,8 +117,11 @@ struct TlbEntry
     CacheGuard guard;
 };
 
-static Types::Status TranslateAccess(CpuState::Core& core, Types::GuestVirt address, Types::AccessType accessType, bool unprivileged,
-                                     Mmu::TranslationResult& result, Mmu::FaultInfo& fault);
+__attribute__((noinline)) static Types::Status TranslateAccessSlow(CpuState::Core& core, Types::GuestVirt address, Types::AccessType accessType,
+                                                                   bool unprivileged, Mmu::TranslationResult& result, Mmu::FaultInfo& fault);
+__attribute__((always_inline)) static inline Types::Status TranslateAccess(CpuState::Core& core, Types::GuestVirt address,
+                                                                          Types::AccessType accessType, bool unprivileged,
+                                                                          Mmu::TranslationResult& result, Mmu::FaultInfo& fault);
 static Types::U64 ReadAccess(CpuState::Core& core, Types::GuestVirt address, Types::AccessSize size, bool unprivileged,
                              Types::Status& status);
 static void WriteAccess(CpuState::Core& core, Types::GuestVirt address, Types::U64 value, Types::AccessSize size, bool unprivileged,
@@ -149,6 +157,13 @@ struct ThreadCache
     Mmu::FastTable fastTable;
     Mmu::FastEntry fetchMemo;
     Types::U64 fastGeneration;
+    // See Mmu::FastLosses and FastExecuted.
+    Types::U64 losses;
+    Types::U64 executed[Mmu::EXECUTED_WORDS];
+    // The ASIDs that were current on this thread since the last full invalidation: nothing is cached under any other.
+    Types::U64 asids[1024];
+    // Whether a global translation of the lower half was cached since then: maintenance by ASID and address reaches it too.
+    bool lowGlobal;
     CacheGuard fastGuards[Mmu::FAST_KIND_COUNT][Mmu::FAST_SLOTS];
     CacheGuard fetchGuard;
     TlbEntry tlb[TLB_SETS][TLB_WAYS];
@@ -160,6 +175,7 @@ alignas(64) static thread_local ThreadCache threadCache;
 static bool validatedCaching = false;
 static thread_local std::mutex* threadDeviceLock = nullptr;
 static thread_local bool threadAccessSecure = true;
+static thread_local bool threadContextSet[Types::NUM_CORES];
 
 __attribute__((always_inline)) static inline bool GuardHolds(const CacheGuard& guard)
 {
@@ -176,11 +192,194 @@ static const Types::U64* HostDescriptor(Types::GuestPhys descriptorAddress)
     return static_cast<const Types::U64*>(Memory::ResolveHost(descriptorAddress, sizeof(Types::U64)));
 }
 
+// TLB maintenance a core still has to apply to its own thread's cache, posted by the cores that broadcast it.
+static constexpr Types::U32 TLB_MAILBOX_CAPACITY = 32;
+
+struct TlbRequest
+{
+    Types::U32 crm;
+    Types::U32 op2;
+    Types::U64 operand;
+};
+
+struct alignas(64) TlbMailbox
+{
+    std::atomic<bool> locked{false};
+    // Whether the core may be using its cached translations right now.
+    std::atomic<bool> running{false};
+    std::atomic<Types::U32> posted{0};
+    std::atomic<Types::U32> applied{0};
+    Types::U32 count{0};
+    bool everything{false};
+    TlbRequest requests[TLB_MAILBOX_CAPACITY];
+};
+
+static TlbMailbox mailboxes[Types::NUM_CORES];
+static std::atomic<Types::U64> deviceWaitNanos{0};
+static thread_local Types::U32 threadCore = Types::NUM_CORES;
+static thread_local Types::U32 threadDeviceDepth = 0;
+static thread_local Types::U32 threadAwaited[Types::NUM_CORES];
+static thread_local bool threadAwaits = false;
+
+static void Relax()
+{
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+
+static void AcquireMailbox(TlbMailbox& box)
+{
+    while (box.locked.exchange(true, std::memory_order_acquire)) Relax();
+}
+
+static void ReleaseMailbox(TlbMailbox& box)
+{
+    box.locked.store(false, std::memory_order_release);
+}
+
+// Returns the ticket that box.applied reaches once the core has applied the request.
+static Types::U32 PostInvalidation(Types::U32 coreIndex, const TlbRequest* request)
+{
+    TlbMailbox& box = mailboxes[coreIndex];
+
+    AcquireMailbox(box);
+
+    if (request == nullptr || box.count == TLB_MAILBOX_CAPACITY) box.everything = true;
+    else box.requests[box.count++] = *request;
+
+    const Types::U32 ticket = box.posted.load(std::memory_order_relaxed) + 1;
+
+    box.posted.store(ticket, std::memory_order_seq_cst);
+    ReleaseMailbox(box);
+
+    Exception::SetAttention(coreIndex, true);
+
+    return ticket;
+}
+
+void Mmu::ApplyRemoteInvalidations()
+{
+    if (threadCore >= Types::NUM_CORES) return;
+
+    TlbMailbox& box = mailboxes[threadCore];
+    TlbRequest requests[TLB_MAILBOX_CAPACITY];
+
+    Exception::SetAttention(threadCore, false);
+
+    AcquireMailbox(box);
+
+    const Types::U32 ticket = box.posted.load(std::memory_order_relaxed);
+    const Types::U32 count = box.count;
+    const bool everything = box.everything;
+
+    std::memcpy(requests, box.requests, count * sizeof(TlbRequest));
+    box.count = 0;
+    box.everything = false;
+    ReleaseMailbox(box);
+
+    if (everything) Mmu::InvalidateAll();
+    else for (Types::U32 index = 0; index < count; ++index) Mmu::InvalidateByOperand(requests[index].crm, requests[index].op2, requests[index].operand);
+
+    Aarch32::Resume(threadCore);
+    box.applied.store(ticket, std::memory_order_seq_cst);
+}
+
+void Mmu::BroadcastInvalidation(Types::U32 crm, Types::U32 op2, Types::U64 operand)
+{
+    Mmu::InvalidateByOperand(crm, op2, operand);
+
+    if (threadCore >= Types::NUM_CORES || crm == TLBI_CRM_LOCAL || crm == TLBI_CRM_RANGE_LOCAL) return;
+
+    const TlbRequest request = {crm, op2, operand};
+
+    for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
+    {
+        if (index != threadCore) threadAwaited[index] = PostInvalidation(index, &request);
+    }
+
+    threadAwaits = true;
+}
+
+void Mmu::WaitForInvalidations()
+{
+    if (!threadAwaits) return;
+
+    threadAwaits = false;
+
+    for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
+    {
+        if (index == threadCore) continue;
+
+        TlbMailbox& box = mailboxes[index];
+
+        // A core that is not running applies its mailbox before it translates anything again.
+        while (box.running.load(std::memory_order_seq_cst) &&
+               static_cast<Types::I32>(box.applied.load(std::memory_order_acquire) - threadAwaited[index]) < 0)
+        {
+            if (Exception::Attention(threadCore)) Mmu::ApplyRemoteInvalidations();
+
+            Relax();
+        }
+    }
+}
+
+void Mmu::PrepareCoreThread(Types::U32 coreIndex, std::mutex* deviceLock)
+{
+    Mmu::PrepareThread();
+    Mmu::SetThreadDeviceLock(deviceLock);
+    threadCore = coreIndex;
+}
+
+void Mmu::BeginSlice()
+{
+    TlbMailbox& box = mailboxes[threadCore];
+
+    box.running.store(true, std::memory_order_seq_cst);
+
+    if (box.posted.load(std::memory_order_seq_cst) != box.applied.load(std::memory_order_relaxed)) Mmu::ApplyRemoteInvalidations();
+}
+
+void Mmu::EndSlice()
+{
+    mailboxes[threadCore].running.store(false, std::memory_order_seq_cst);
+}
+
+// While it waits for the devices and uses them a core translates nothing, so the others need not wait for it.
+Mmu::DeviceGuard::DeviceGuard()
+{
+    if (threadDeviceLock == nullptr || threadDeviceDepth++ != 0) return;
+    if (threadCore < Types::NUM_CORES) mailboxes[threadCore].running.store(false, std::memory_order_seq_cst);
+
+    if (threadDeviceLock->try_lock()) return;
+
+    const Types::U64 began = Clock::HostNanos();
+
+    threadDeviceLock->lock();
+    deviceWaitNanos.fetch_add(Clock::HostNanos() - began, std::memory_order_relaxed);
+}
+
+Types::U64 Mmu::DeviceWaitNanos()
+{
+    return deviceWaitNanos.load(std::memory_order_relaxed);
+}
+
+Mmu::DeviceGuard::~DeviceGuard()
+{
+    if (threadDeviceLock == nullptr || --threadDeviceDepth != 0) return;
+
+    threadDeviceLock->unlock();
+
+    if (threadCore < Types::NUM_CORES) mailboxes[threadCore].running.store(true, std::memory_order_seq_cst);
+}
+
 static Types::U64 DeviceRead(Types::GuestPhys address, Types::AccessSize size, Types::Status& status)
 {
     if (threadDeviceLock == nullptr) return Mmio::Read(address, size, status);
 
-    std::lock_guard<std::mutex> guard(*threadDeviceLock);
+    const Mmu::DeviceGuard guard;
 
     return Mmio::Read(address, size, status);
 }
@@ -193,7 +392,7 @@ static void DeviceWrite(Types::GuestPhys address, Types::U64 value, Types::Acces
         return;
     }
 
-    std::lock_guard<std::mutex> guard(*threadDeviceLock);
+    const Mmu::DeviceGuard guard;
 
     Mmio::Write(address, value, size, status);
 }
@@ -212,8 +411,25 @@ static void RefreshCoreWords()
     }
 }
 
+static void LoseExecuted()
+{
+    threadCache.losses = threadCache.losses + 1;
+    std::memset(threadCache.executed, 0, sizeof(threadCache.executed));
+}
+
+static void NoteAsid(Types::U16 asid)
+{
+    threadCache.asids[asid / 64u] |= Types::U64(1) << (asid % 64u);
+}
+
+static bool AsidSeen(Types::U16 asid)
+{
+    return (threadCache.asids[asid / 64u] >> (asid % 64u) & 1u) != 0;
+}
+
 static void FastInvalidate()
 {
+    LoseExecuted();
     threadCache.fastGeneration = threadCache.fastGeneration + 1;
 
     if ((threadCache.fastGeneration & FAST_GENERATION_MASK) == 0)
@@ -233,6 +449,12 @@ __attribute__((always_inline)) static inline Types::U32 FastSlot(Types::U64 page
 
 static void FastInvalidatePage(Types::U64 page)
 {
+    static_assert(FAST_ASID_SHIFT == 8, "Mmu::AsidOfCoreWord");
+
+    const Types::U32 bit = static_cast<Types::U32>(page ^ (page >> 14)) & (Mmu::EXECUTED_WORDS * 64u - 1u);
+
+    if ((threadCache.executed[bit / 64u] >> (bit % 64u) & 1u) != 0) LoseExecuted();
+
     const Types::U32 slot = FastSlot(page);
 
     for (Types::U32 kind = 0; kind < Mmu::FAST_KIND_COUNT; ++kind)
@@ -848,6 +1070,11 @@ bool Mmu::ValidatedCaching()
     return validatedCaching;
 }
 
+std::mutex* Mmu::ThreadDeviceLock()
+{
+    return threadDeviceLock;
+}
+
 void Mmu::SetThreadDeviceLock(std::mutex* deviceLock)
 {
     threadDeviceLock = deviceLock;
@@ -886,6 +1113,33 @@ bool Mmu::OpenFetchWindow(CpuState::Core& core, Types::GuestVirt address, Mmu::F
     return true;
 }
 
+bool Mmu::FastAccessPlain(Types::U32 coreIndex)
+{
+    const Mmu::Context& context = contexts[coreIndex & (Types::NUM_CORES - 1)];
+
+    return context.enabled && context.regime != Mmu::REGIME_SINGLE_RANGE && (context.sctlr & SCTLR_ALIGNMENT_CHECK) == 0 && !validatedCaching;
+}
+
+const Mmu::FastEntry* Mmu::FastEntries(Types::AccessType accessType)
+{
+    return threadCache.fastTable.entries[KindIndexOf(accessType, false)];
+}
+
+const Types::U64* Mmu::FastCoreWord(Types::AccessType accessType, Types::U32 coreIndex)
+{
+    return &threadCache.fastTable.coreWords[KindIndexOf(accessType, false)][coreIndex & (Types::NUM_CORES - 1)];
+}
+
+const Types::U64* Mmu::FastLosses()
+{
+    return &threadCache.losses;
+}
+
+Types::U64* Mmu::FastExecuted()
+{
+    return threadCache.executed;
+}
+
 void Mmu::PrepareThread()
 {
     threadCache.fastGeneration = 1;
@@ -922,6 +1176,32 @@ void Mmu::SetContext(Types::U32 coreIndex, const Mmu::Context& context)
     if (coreIndex >= Types::NUM_CORES) return;
 
     const Mmu::Context& previous = contexts[coreIndex];
+
+    // Every slice sets the context again; when it did not change, what this thread cached under it still holds.
+    if (previous.enabled && threadContextSet[coreIndex] && std::memcmp(&previous, &context, sizeof(context)) == 0) return;
+
+    // Another process on the same core: its tables and ASID are new and all the rest is as it was. As on the hardware, what is
+    // cached stays and answers again when its ASID comes back; the guest invalidates an ASID before it gives it to another space.
+    if (previous.enabled && context.enabled && threadContextSet[coreIndex] && (threadCore == coreIndex || threadCore >= Types::NUM_CORES))
+    {
+        Mmu::Context moved = previous;
+
+        moved.ttbr0 = context.ttbr0;
+        moved.asid = context.asid;
+        moved.ttbr1 = (previous.ttbr1 & (OUTPUT_ADDRESS_MASK | TTBR_COMMON_NOT_PRIVATE)) | (context.ttbr1 & ~(OUTPUT_ADDRESS_MASK | TTBR_COMMON_NOT_PRIVATE));
+
+        if (std::memcmp(&moved, &context, sizeof(context)) == 0)
+        {
+            contexts[coreIndex] = context;
+            NoteAsid(context.asid);
+            RefreshCoreWords();
+            return;
+        }
+    }
+
+    threadContextSet[coreIndex] = true;
+    NoteAsid(context.asid);
+
     Types::GuestPhys lowBase = context.ttbr0 & OUTPUT_ADDRESS_MASK;
     Types::GuestPhys highBase = context.ttbr1 & OUTPUT_ADDRESS_MASK;
     bool regimeChanged = (previous.ttbr0 & OUTPUT_ADDRESS_MASK) != lowBase ||
@@ -930,6 +1210,9 @@ void Mmu::SetContext(Types::U32 coreIndex, const Mmu::Context& context)
 
     contexts[coreIndex] = context;
     FastInvalidate();
+
+    // PSCI sets up a core from another core's thread; the thread that runs it has to notice.
+    if (threadCore < Types::NUM_CORES && threadCore != coreIndex) PostInvalidation(coreIndex, nullptr);
 
     if (regimeChanged) TlbInvalidateRegime(static_cast<Types::U16>(coreIndex), lowBase, highBase);
 }
@@ -1002,8 +1285,8 @@ static bool SelectTableRegister(const Mmu::Context& context, Types::GuestVirt st
     return true;
 }
 
-static Types::Status TranslateAccess(CpuState::Core& core, Types::GuestVirt address, Types::AccessType accessType, bool unprivileged,
-                                     Mmu::TranslationResult& result, Mmu::FaultInfo& fault)
+__attribute__((noinline)) static Types::Status TranslateAccessSlow(CpuState::Core& core, Types::GuestVirt address, Types::AccessType accessType, bool unprivileged,
+                                                                   Mmu::TranslationResult& result, Mmu::FaultInfo& fault)
 {
     Types::U32 coreIndex = core.coreIndex & (Types::NUM_CORES - 1);
     const Mmu::Context& context = contexts[coreIndex];
@@ -1077,6 +1360,7 @@ static Types::Status TranslateAccess(CpuState::Core& core, Types::GuestVirt addr
         filled.owner = owner;
         filled.tableBase = tableBase;
         filled.secure = context.secure;
+        if (filled.global && (stripped & TAG_SIGN_BIT) == 0) threadCache.lowGlobal = true;
         entry = TlbInsert(filled);
     }
 
@@ -1114,6 +1398,35 @@ static Types::Status TranslateAccess(CpuState::Core& core, Types::GuestVirt addr
     }
 
     return Types::Status::Ok;
+}
+
+// The hit path alone, small enough that a translation found in the fetch memo or the fast table does not pay the stack frame
+// of the table walk (the whole function used to save eight registers and reserve 0x128 bytes on every call, and fetches
+// call it once per instruction). A miss goes on to TranslateAccessSlow, which looks again and walks the tables.
+__attribute__((always_inline)) static inline Types::Status TranslateAccess(CpuState::Core& core, Types::GuestVirt address,
+                                                                          Types::AccessType accessType, bool unprivileged,
+                                                                          Mmu::TranslationResult& result, Mmu::FaultInfo& fault)
+{
+    Types::U32 coreIndex = core.coreIndex & (Types::NUM_CORES - 1);
+    const Mmu::Context& context = contexts[coreIndex];
+
+    if (!context.enabled) return TranslateAccessSlow(core, address, accessType, unprivileged, result, fault);
+
+    threadAccessSecure = context.secure;
+
+    const Types::GuestVirt stripped = ApplyTagPolicy(context, address);
+    const Types::U64 cachedPage = stripped >> Types::PAGE_SHIFT;
+    const Types::U32 kind = KindIndexOf(accessType, unprivileged);
+    const Types::U64 cachedContext = FastContext(core, coreIndex, kind);
+
+    if (accessType == Types::AccessType::Execute && threadCache.fetchMemo.page == cachedPage &&
+        (threadCache.fetchMemo.context & ~FAST_NO_HOST) == cachedContext && GuardHolds(threadCache.fetchGuard))
+    {
+        FillTranslation(result, threadCache.fetchMemo, stripped);
+        return Types::Status::Ok;
+    }
+
+    return TranslateAccessSlow(core, address, accessType, unprivileged, result, fault);
 }
 
 static Types::U64 ReadAccess(CpuState::Core& core, Types::GuestVirt address, Types::AccessSize size, bool unprivileged,
@@ -1218,6 +1531,26 @@ static void WriteAccess(CpuState::Core& core, Types::GuestVirt address, Types::U
     }
 }
 
+const Types::U8* Mmu::FetchHostFast(CpuState::Core& core, Types::GuestVirt address)
+{
+    const Types::U32 coreIndex = core.coreIndex & (Types::NUM_CORES - 1);
+    const Mmu::Context& context = contexts[coreIndex];
+
+    if (!context.enabled) return nullptr;
+
+    const Types::GuestVirt stripped = ApplyTagPolicy(context, address);
+    const Types::U32 kind = KindIndexOf(Types::AccessType::Execute, false);
+
+    // An exact context match also means FAST_NO_HOST is clear, so the memo has host bytes behind it.
+    if (threadCache.fetchMemo.page != (stripped >> Types::PAGE_SHIFT)) return nullptr;
+    if (threadCache.fetchMemo.context != FastContext(core, coreIndex, kind)) return nullptr;
+    if (!GuardHolds(threadCache.fetchGuard)) return nullptr;
+
+    threadAccessSecure = context.secure;
+
+    return reinterpret_cast<const Types::U8*>(threadCache.fetchMemo.hostDelta + stripped);
+}
+
 Types::Status Mmu::Translate(CpuState::Core& core, Types::GuestVirt address, Types::AccessType accessType, Mmu::TranslationResult& result,
                              Mmu::FaultInfo& fault)
 {
@@ -1314,6 +1647,9 @@ void Mmu::WriteUnprivileged(CpuState::Core& core, Types::GuestVirt address, Type
 void Mmu::InvalidateAll()
 {
     FastInvalidate();
+    std::memset(threadCache.asids, 0, sizeof(threadCache.asids));
+    threadCache.lowGlobal = false;
+    for (const Mmu::Context& context : contexts) NoteAsid(context.asid);
 
     std::memset(threadCache.tlbVictim, 0, sizeof(threadCache.tlbVictim));
     threadCache.tlbGeneration = threadCache.tlbGeneration + 1;
@@ -1332,6 +1668,8 @@ void Mmu::InvalidateAll()
 
 void Mmu::InvalidateAsid(Types::U16 asid)
 {
+    if (!AsidSeen(asid)) return;
+
     FastInvalidate();
 
     for (Types::U32 set = 0; set < TLB_SETS; ++set)
@@ -1394,6 +1732,12 @@ void Mmu::InvalidateByOperand(Types::U32 crm, Types::U32 op2, Types::U64 operand
 
     if (op2 == TLBI_OP2_VA || op2 == TLBI_OP2_VAA || op2 == TLBI_OP2_VAL || op2 == TLBI_OP2_VAAL)
     {
+        const bool byAsid = op2 == TLBI_OP2_VA || op2 == TLBI_OP2_VAL;
+
+        // A page of a process this thread has not run: nothing of it is here.
+        if (byAsid && (Mmu::AddressFromOperand(operand) & TAG_SIGN_BIT) == 0 && !threadCache.lowGlobal &&
+            !AsidSeen(static_cast<Types::U16>(operand >> TLBI_ASID_SHIFT))) return;
+
         Mmu::InvalidateVa(Mmu::AddressFromOperand(operand));
         return;
     }

@@ -17,6 +17,7 @@
 #include "Pbl.hpp"
 #include "WorldSwitch.hpp"
 #include "GicBridge.hpp"
+#include "Gpu.hpp"
 #include "Psci.hpp"
 #include "Rkp.hpp"
 #include "Kdp.hpp"
@@ -25,6 +26,7 @@
 #include "Timer.hpp"
 #include "Devices.hpp"
 #include "Scm.hpp"
+#include "Haven.hpp"
 #include "Spmi.hpp"
 #include "ResetGate.hpp"
 #include "HwVault.hpp"
@@ -32,9 +34,17 @@
 #include "Uart.hpp"
 #include "VerifiedBoot.hpp"
 #include "HostOs.hpp"
+#include "Wlan.hpp"
 
+#include <chrono>
+#include <atomic>
+#include <array>
+#include <map>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -277,7 +287,7 @@ struct FaultSignature
     Types::U8 level;
 };
 
-struct CoreRunState
+struct alignas(64) CoreRunState
 {
     Types::U64 exceptionRun;
     Types::U64 exceptionsLogged;
@@ -286,9 +296,24 @@ struct CoreRunState
     FaultSignature lastFault;
     bool halted;
     bool haltedOnEvent;
+    // Halted inside PSCI CPU_SUSPEND.
+    bool suspended;
 };
 
-static CpuState::Core gCores[Types::NUM_CORES];
+// Each core in cache lines of its own: in a parallel round every one is written by a different host thread.
+struct CoreArray
+{
+    struct alignas(64) Slot
+    {
+        CpuState::Core core;
+    };
+
+    Slot slots[Types::NUM_CORES];
+
+    CpuState::Core& operator[](Types::U32 index) { return slots[index].core; }
+};
+
+static CoreArray gCores;
 static bool gPowered[Types::NUM_CORES];
 static Types::U64 gFurthestPc[Types::NUM_CORES];
 static MmuMirror gMirror[Types::NUM_CORES];
@@ -344,6 +369,8 @@ static constexpr Types::U64 BREAK_DUMP_BYTES = 128;
 static constexpr Types::U32 EXCEPTION_LOG_LIMIT = 16;
 static constexpr Types::U64 IDLE_REPORT_LIMIT = 24;
 static constexpr Types::U64 IDLE_BARREN_LIMIT = 1u << 20;
+static constexpr Types::U64 GPU_WAIT_NANOS = 2000000ull;
+static constexpr Types::U64 BARREN_IDLE_STEPS = 32;
 static constexpr Types::U64 SECURE_COLD_BOOT_MAX_STEPS = 50000000ULL;
 static constexpr Types::U64 SECURE_COLD_BOOT_SETTLE_STEPS = 4000000ULL;
 static constexpr Types::U64 EXCEPTION_STORM_WINDOW = 1u << 16;
@@ -1566,8 +1593,11 @@ static Types::U32 ClassifyExit(Types::U32 exitRequest, const char*& reason)
 
 static void ServiceSecureMonitorCall(CpuState::Core& core)
 {
+    const Mmu::DeviceGuard guard;
+
     if (Psci::Service(core)) return;
     if (Scm::Service(core)) return;
+    if (Haven::Service(core)) return;
 
     LOG_DEBUG(Log::Category::Smc, "machine: core %u issued an unclaimed smc 0x%016llx x1=0x%llx x2=0x%llx x3=0x%llx",
               core.coreIndex, static_cast<unsigned long long>(core.x[0]), static_cast<unsigned long long>(core.x[1]),
@@ -2455,9 +2485,9 @@ Types::Status Machine::BuildDeviceTree(const void* source, Types::U64 sourceLeng
         spliceCount = spliceCount + 1;
     }
 
-    const Types::U64 redistributorBase = gConfig.useHvf ? Hvf::RedistributorBase() : Gic::SM8550_GICR_BASE;
+    const Types::U64 redistributorBase = gConfig.useHvf ? Hvf::RedistributorBase() : Gic::GICR_BASE;
     const Types::U64 redistributorSize = static_cast<Types::U64>(coreCount) * Gic::GICR_STRIDE;
-    const bool gicRegFits = edit.gicPresent && FitsInCells(edit.gicAddressCells, Gic::SM8550_GICD_BASE) &&
+    const bool gicRegFits = edit.gicPresent && FitsInCells(edit.gicAddressCells, Gic::GICD_BASE) &&
                             FitsInCells(edit.gicAddressCells, redistributorBase) &&
                             FitsInCells(edit.gicSizeCells, Gic::GICD_FRAME_SIZE) &&
                             FitsInCells(edit.gicSizeCells, redistributorSize);
@@ -2466,7 +2496,7 @@ Types::Status Machine::BuildDeviceTree(const void* source, Types::U64 sourceLeng
     {
         Types::U32 gicRegLength = 12;
 
-        gicRegLength = gicRegLength + EncodeCells(gicRegPayload + gicRegLength, edit.gicAddressCells, Gic::SM8550_GICD_BASE);
+        gicRegLength = gicRegLength + EncodeCells(gicRegPayload + gicRegLength, edit.gicAddressCells, Gic::GICD_BASE);
         gicRegLength = gicRegLength + EncodeCells(gicRegPayload + gicRegLength, edit.gicSizeCells, Gic::GICD_FRAME_SIZE);
         gicRegLength = gicRegLength + EncodeCells(gicRegPayload + gicRegLength, edit.gicAddressCells, redistributorBase);
         gicRegLength = gicRegLength + EncodeCells(gicRegPayload + gicRegLength, edit.gicSizeCells, redistributorSize);
@@ -2866,6 +2896,7 @@ Types::Status Machine::Initialise(const Machine::Config& config)
     status = Interpreter::Initialise();
     if (!Types::IsOk(status)) return FailStatus(Machine::Stage::Timer, "interpreter initialisation failed", status);
 
+    Haven::Reset();
     status = Psci::Initialise();
     if (!Types::IsOk(status)) return FailStatus(Machine::Stage::Timer, "psci initialisation failed", status);
 
@@ -3616,6 +3647,142 @@ void Machine::DumpCore(Types::U32 coreIndex)
     Machine::DumpTrace();
 }
 
+// DM2Q_GUEST_PROFILE=1: every slice end is a sample of what the guest was running. The table comes out when the run stops, as
+// "profile: samples asid pc instruction", and for kernel code "callers: samples pc caller caller ..." from the frame records.
+struct GuestProfile
+{
+    struct Key
+    {
+        Types::U64 pc;
+        Types::U32 context;
+        Types::U32 word;
+
+        bool operator<(const Key& other) const
+        {
+            return pc != other.pc ? pc < other.pc : context < other.context;
+        }
+    };
+
+    static constexpr Types::U32 DEPTH = 8;
+
+    std::map<Key, Types::U64> samples;
+    std::map<std::array<Types::U64, DEPTH>, Types::U64> chains;
+};
+
+static GuestProfile gGuestProfile[Types::NUM_CORES];
+
+static bool GuestProfileEnabled()
+{
+    static const bool enabled = std::getenv("DM2Q_GUEST_PROFILE") != nullptr;
+
+    return enabled;
+}
+
+static void SampleGuest(CpuState::Core& core, Types::U32 coreIndex)
+{
+    Types::U32 word = 0;
+
+    FetchWord(core, core.pc, word);
+    ++gGuestProfile[coreIndex].samples[{ core.pc, static_cast<Types::U32>(SysReg::ReadStored(coreIndex, ENC_TTBR1_EL1) >> ASID_SHIFT), word }];
+
+    if (core.currentEl != static_cast<Types::U8>(Types::ExceptionLevel::El1)) return;
+
+    std::array<Types::U64, GuestProfile::DEPTH> chain = { core.x[30] };
+    Types::U64 frame = core.x[29];
+
+    for (Types::U32 depth = 1; depth < GuestProfile::DEPTH; ++depth)
+    {
+        Types::Status status = Types::Status::Ok;
+        const Types::U64 next = Mmu::Read(core, frame, Types::AccessSize::Doubleword, status);
+        const Types::U64 caller = Types::IsOk(status) ? Mmu::Read(core, frame + 8, Types::AccessSize::Doubleword, status) : 0;
+
+        if (!Types::IsOk(status) || caller == 0) break;
+
+        chain[depth] = caller;
+        if (next <= frame) break;
+
+        frame = next;
+    }
+
+    ++gGuestProfile[coreIndex].chains[chain];
+}
+
+static void PrintGuestProfile()
+{
+    std::map<GuestProfile::Key, Types::U64> merged;
+
+    for (const GuestProfile& profile : gGuestProfile)
+    {
+        for (const auto& [key, count] : profile.samples) merged[key] += count;
+    }
+
+    for (const GuestProfile& profile : gGuestProfile)
+    {
+        for (const auto& [chain, count] : profile.chains)
+        {
+            std::printf("callers: %llu", static_cast<unsigned long long>(count));
+            for (const Types::U64 caller : chain) std::printf(" 0x%llx", static_cast<unsigned long long>(caller));
+            std::printf("\n");
+        }
+    }
+
+    for (const auto& [key, count] : merged)
+    {
+        std::printf("profile: %llu %u 0x%llx %08x\n", static_cast<unsigned long long>(count), key.context, static_cast<unsigned long long>(key.pc), key.word);
+    }
+}
+
+// DM2Q_CORE_REPORT=1: where every core stands when the run stops, for a guest that seems stuck. DM2Q_PERCPU_PEEK=ADDR adds the
+// word each core keeps in that per-cpu variable of the kernel (its link address; TPIDR_EL1 holds the offset).
+static void PrintCoreReport(Types::U32 coreCount)
+{
+    const char* peekText = std::getenv("DM2Q_PERCPU_PEEK");
+    const Types::U64 peek = peekText != nullptr ? std::strtoull(peekText, nullptr, 0) : 0;
+
+    for (Types::U32 index = 0; index < coreCount; ++index)
+    {
+        CpuState::Core& core = gCores[index];
+        const CoreRunState& runState = gRunState[index];
+        Types::U32 pending = 0;
+        Types::U32 active = 0;
+
+        for (Types::U32 id = 0; id < 32; ++id)
+        {
+            if (Gic::IsPending(index, id)) pending |= 1u << id;
+            if (Gic::IsActive(index, id)) active |= 1u << id;
+        }
+
+        std::printf("core %u: powered=%u halted=%u barren=%llu el=%u pc=0x%llx lr=0x%llx daif=0x%x pending=0x%08x active=0x%08x running=0x%02x pmr=0x%02x irq=%u fiq=%u "
+                    "takeable=%u arm32=%u position=%llu",
+                    index, gPowered[index] ? 1u : 0u, runState.halted ? 1u : 0u, static_cast<unsigned long long>(runState.barrenIdles), core.currentEl,
+                    static_cast<unsigned long long>(core.pc), static_cast<unsigned long long>(core.x[30]), static_cast<unsigned>(core.daif), pending, active,
+                    Gic::RunningPriorityOf(index), Gic::PriorityMaskOf(index), Gic::IrqAsserted(index) ? 1u : 0u, Gic::FiqAsserted(index) ? 1u : 0u,
+                    Exception::HasPendingInterrupt(core) ? 1u : 0u, Aarch32::Active(index) ? 1u : 0u, static_cast<unsigned long long>(Clock::CorePosition(index)));
+
+        if (peek != 0)
+        {
+            const Types::U64 address = peek + SysReg::ReadStored(index, SysReg::PackEncoding(3, 0, 13, 0, 4));
+            const Types::U8 level = core.currentEl;
+            Types::Status status = Types::Status::Ok;
+
+            // The kernel's mapping is out of reach of user code: look as the kernel would.
+            core.currentEl = 1;
+            const Types::U64 value = Mmu::Read(core, address, Types::AccessSize::Doubleword, status);
+            core.currentEl = level;
+
+            std::printf(" percpu[0x%llx]=0x%llx%s", static_cast<unsigned long long>(address), static_cast<unsigned long long>(value), Types::IsOk(status) ? "" : " (unreadable)");
+        }
+
+        std::printf("\n");
+    }
+}
+
+// Whether guest cores are running on their own host threads (Machine::RunSystem in parallel rounds). The scheduler thread sets
+// it while no worker runs.
+static bool gParallelRun = false;
+// Raised when the first core of a round has run its whole slice: the others stop where they are.
+alignas(64) static std::atomic<bool> gRoundStop{false};
+
 static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstructions, bool yieldOnHalt)
 {
     Machine::RunResult result = {};
@@ -3665,6 +3832,7 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
 
     runState.halted = false;
     runState.haltedOnEvent = false;
+    runState.suspended = false;
 
     bool tracing = gTraceInstructions || gTraceRing;
     Types::U64 furthestPc = gFurthestPc[coreIndex];
@@ -3674,9 +3842,19 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
 
     Types::U64 syncedSequence = ~Types::U64(0);
 
+    // The debugging options stay fixed for the run: read them once, not after every guest instruction (the compiler
+    // cannot keep globals in registers across the calls in the loop).
+    const Types::U64 breakPc = gConfig.breakPc;
+    const Types::U64 traceFromPc = gConfig.traceFromPc;
+    const Types::I32 breakRegister = gConfig.breakRegister;
+    // DM2Q_NO_BURST=1 forces the one-instruction path, to compare the two.
+    static const bool burstDisabled = std::getenv("DM2Q_NO_BURST") != nullptr;
+    const bool burstPossible = !burstDisabled && breakPc == 0 && traceFromPc == 0 && !gConfig.surveyCpuGaps && !Exception::El3Implemented();
+
     while (running)
     {
-        if (gSliceHook != nullptr && !gSliceHook(gSliceContext, coreIndex))
+        // In a parallel round the hook and the other cores' timers belong to the scheduler thread, between rounds.
+        if (!gParallelRun && gSliceHook != nullptr && !gSliceHook(gSliceContext, coreIndex))
         {
             result.exitReason = Types::EXIT_NONE;
             result.stopReason = "a slice hook requested a stop";
@@ -3684,12 +3862,18 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
             break;
         }
 
-        Timer::Update();
+        if (gParallelRun) Timer::UpdateCore(coreIndex);
+        else Timer::Update();
 
         const Types::U64 updateNanos = Clock::GuestNanos();
-        const Types::U64 nextDeadline = Timer::NextFutureDeadlineNanos();
+        const Types::U64 nextDeadline = gParallelRun ? Timer::NextFutureDeadlineNanosOf(coreIndex) : Timer::NextFutureDeadlineNanos();
         const bool deadlineAhead = nextDeadline != Timer::NO_DEADLINE && nextDeadline > updateNanos;
         const Types::U64 deadline = deadlineAhead ? nextDeadline : Timer::NO_DEADLINE;
+        // The same deadline as an instruction count: comparing counts after each instruction is exact and avoids turning
+        // the count into nanoseconds every time (that conversion was a fifth of the host time).
+        const Types::U64 deadlineRetired = deadline != Timer::NO_DEADLINE ? Clock::RetiredAtNanos(deadline) : Clock::NO_RETIRED_THRESHOLD;
+        const bool deadlineByCount = deadline == Timer::NO_DEADLINE || deadlineRetired != Clock::NO_RETIRED_THRESHOLD;
+        const bool burstAllowed = burstPossible && deadlineByCount;
         const Types::U64 sliceSequence = Interpreter::SystemSequence();
         Types::U64 sequenceSeen = sliceSequence;
 
@@ -3701,14 +3885,13 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
                 break;
             }
 
-            const Types::U64 pc = core.pc;
+            Types::U64 pc = core.pc;
 
             if (pc > furthestPc) furthestPc = pc;
 
-            const bool breakRegisterMatches = gConfig.breakRegister < 0 ||
-                (gConfig.breakRegister <= 30 && core.x[gConfig.breakRegister] == gConfig.breakRegisterValue);
-
-            if (gConfig.breakPc != 0 && pc == gConfig.breakPc && breakRegisterMatches && ++gBreakArrivals >= gConfig.breakHit)
+            if (breakPc != 0 && pc == breakPc &&
+                (breakRegister < 0 || (breakRegister <= 30 && core.x[breakRegister] == gConfig.breakRegisterValue)) &&
+                ++gBreakArrivals >= gConfig.breakHit)
             {
                 result.exitReason = Types::EXIT_HALT;
                 result.stopReason = "breakpoint";
@@ -3716,7 +3899,7 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
                 break;
             }
 
-            if (gConfig.traceFromPc != 0 && pc == gConfig.traceFromPc && !gTraceInstructions)
+            if (traceFromPc != 0 && pc == traceFromPc && !gTraceInstructions)
             {
                 LOG_INFO(Log::Category::Machine, "machine: instruction trace starts at 0x%llx", static_cast<unsigned long long>(pc));
                 gTraceInstructions = true;
@@ -3725,6 +3908,17 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
 
             if (tracing) RecordInstruction(core, pc);
 
+            if (gParallelRun)
+            {
+                if (Exception::Attention(coreIndex)) Mmu::ApplyRemoteInvalidations();
+
+                if (gRoundStop.load(std::memory_order_acquire))
+                {
+                    running = false;
+                    break;
+                }
+            }
+
             if (syncedSequence != sequenceSeen)
             {
                 SyncMmuContext(core);
@@ -3732,12 +3926,44 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
             }
 
             const Types::U64 entriesBefore = Exception::EntryCount(coreIndex);
-            Types::Status status = Interpreter::Step(core);
+            Types::Status status = Types::Status::Ok;
+            Interpreter::Burst burst = {};
+
+            if (burstAllowed && !tracing)
+            {
+                Types::U64 budget = slice - inSlice;
+
+                if (maxInstructions != 0) budget = std::min(budget, maxInstructions - steps);
+
+                // The slice also ends when the retired count reaches the next timer deadline (checked after each instruction).
+                if (deadlineRetired != Clock::NO_RETIRED_THRESHOLD)
+                {
+                    const Types::U64 retired = *Clock::RetiredCounterStorage();
+
+                    budget = Clock::ElapsedInstructions() >= deadlineRetired ? 1u : std::min(budget, deadlineRetired - retired);
+                }
+
+                burst = Interpreter::RunBurst(core, budget);
+            }
+
+            if (burst.steps != 0)
+            {
+                status = burst.status;
+                pc = burst.lastPc;
+                if (burst.furthestPc > furthestPc) furthestPc = burst.furthestPc;
+                if (burst.steps > 1) sameCount = 0;
+                previousPc = pc;
+                steps = steps + burst.steps;
+                inSlice = inSlice + static_cast<Types::U32>(burst.steps);
+            }
+            else
+            {
+                status = Interpreter::Step(core);
+                steps = steps + 1;
+                inSlice = inSlice + 1;
+            }
 
             sequenceSeen = Interpreter::SystemSequence();
-
-            steps = steps + 1;
-            inSlice = inSlice + 1;
             result.lastPc = pc;
 
             bool refusalSurveyed = false;
@@ -3770,6 +3996,8 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
                 const char* reason = "external exit request";
                 Types::U32 classified = ClassifyExit(core.exitRequest, reason);
 
+                const bool secureCall = classified == Types::EXIT_SMC;
+
                 core.exitRequest = Types::EXIT_NONE;
 
                 if (classified == Types::EXIT_SMC)
@@ -3792,10 +4020,13 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
                     idleEvents = idleEvents + 1;
                     runState.halted = true;
                     runState.haltedOnEvent = waitsForEvent;
+                    runState.suspended = secureCall;
 
                     if (!waitsForEvent)
                     {
-                        const bool progressed = Exception::HasPendingInterrupt(core);
+                        // The kernel sleeps with interrupts masked, so none is ever pending for it here: having run code since it
+                        // last slept is progress too. Without that the count only grows, and at the limit the core never wakes.
+                        const bool progressed = Exception::HasPendingInterrupt(core) || steps > BARREN_IDLE_STEPS;
 
                         barrenIdles = progressed ? 0 : barrenIdles + 1;
                     }
@@ -3904,7 +4135,14 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
 
             if (sequenceSeen != sliceSequence) break;
 
-            if (deadline != Timer::NO_DEADLINE && Clock::GuestNanos() >= deadline) break;
+            if (deadlineByCount)
+            {
+                if (deadlineRetired != Clock::NO_RETIRED_THRESHOLD && Clock::ElapsedInstructions() >= deadlineRetired) break;
+            }
+            else if (Clock::GuestNanos() >= deadline)
+            {
+                break;
+            }
         }
     }
 
@@ -3914,7 +4152,10 @@ static Machine::RunResult ExecuteCore(Types::U32 coreIndex, Types::U64 maxInstru
     runState.retiredAtLastException = retiredAtLastException;
     runState.barrenIdles = barrenIdles;
 
-    Timer::Update();
+    if (gParallelRun) Timer::UpdateCore(coreIndex);
+    else Timer::Update();
+
+    if (GuestProfileEnabled() && steps > 64) SampleGuest(core, coreIndex);
 
     result.coreSlices = 1;
     result.instructionsRetired = core.instructionsRetired - startRetired;
@@ -3976,6 +4217,8 @@ static bool CoreIsWakeable(Types::U32 coreIndex, Types::U32 ranMask)
 
     if (Exception::HasPendingInterrupt(gCores[coreIndex])) return true;
 
+    if (runState.suspended && Gic::WakeRequested(coreIndex)) return true;
+
     if ((Gic::IrqAsserted(coreIndex) || Gic::FiqAsserted(coreIndex)) && runState.barrenIdles < IDLE_BARREN_LIMIT) return true;
 
     if (runState.haltedOnEvent && (ranMask & ~(Types::U32(1) << coreIndex)) != 0) return true;
@@ -3996,9 +4239,17 @@ static void AccumulateSlice(Machine::RunResult& total, const Machine::RunResult&
 
 static bool SystemIdle(Machine::RunResult& result, Types::U64& barrenRounds)
 {
+    // A GPU ainda desenha: o guest dormiu à espera dela, e pular o relógio até o próximo prazo a faria parecer travada.
+    if (Gpu::AwaitRing(GPU_WAIT_NANOS))
+    {
+        barrenRounds = 0;
+        return true;
+    }
+
     Timer::Update();
 
-    const Types::U64 deadline = Timer::NextFutureDeadlineNanos();
+    // The Wi-Fi firmware also has work of its own (a scan that ends, an answer from the access point): do not skip past it.
+    const Types::U64 deadline = std::min(Timer::NextFutureDeadlineNanos(), Wlan::NextDeadlineNanos());
     const Types::U64 now = Clock::GuestNanos();
 
     if (deadline == Timer::NO_DEADLINE)
@@ -4012,7 +4263,8 @@ static bool SystemIdle(Machine::RunResult& result, Types::U64& barrenRounds)
 
     if (deadline > now)
     {
-        const Types::U64 reach = deadline - now > Clock::MAX_SKIP_NANOS ? now + Clock::MAX_SKIP_NANOS : deadline;
+        const Types::U64 allowed = Wlan::IdleReachNanos(now, deadline);
+        const Types::U64 reach = allowed - now > Clock::MAX_SKIP_NANOS ? now + Clock::MAX_SKIP_NANOS : allowed;
 
         skipped = Clock::SkipTo(reach);
     }
@@ -4035,6 +4287,495 @@ static bool SystemIdle(Machine::RunResult& result, Types::U64& barrenRounds)
     result.stopReason = "every core is halted and the wake-up deadline never arrives";
 
     return false;
+}
+
+static std::atomic<bool> gGuestIsUp{false};
+
+void Machine::GuestIsUp()
+{
+    gGuestIsUp.store(true, std::memory_order_relaxed);
+}
+
+bool Machine::GuestUp()
+{
+    return gGuestIsUp.load(std::memory_order_relaxed);
+}
+
+// Keeps the guest's clock with the host's, see Machine::GuestIsUp. Used by the scheduler thread between rounds.
+namespace
+{
+    class HostPace
+    {
+    public:
+        HostPace()
+        {
+            const char* text = std::getenv("DM2Q_REALTIME");
+
+            limit = text != nullptr ? std::strtoull(text, nullptr, 0) : 0;
+        }
+
+        // After a round: the time the host took for it beyond what its instructions stand for, up to the limit.
+        void AfterRound()
+        {
+            if (!Active()) return;
+
+            const Types::U64 host = Clock::HostNanos();
+            const Types::U64 guest = Clock::GuestNanos();
+            const Types::U64 hostPassed = host - hostMark;
+            const Types::U64 guestPassed = guest - guestMark;
+
+            if (hostPassed > guestPassed) owed = std::min(owed + std::min(hostPassed - guestPassed, guestPassed * (limit - 1u)), MAX_OWED_NANOS);
+
+            Advance(guest, owed);
+            Mark(host);
+        }
+
+        // Every core sleeps: waits like the host does. False when the pace is not kept and the time may be skipped.
+        bool WhileIdle()
+        {
+            if (!Active()) return false;
+
+            Timer::Update();
+
+            const Types::U64 deadline = Timer::NextFutureDeadlineNanos();
+            const Types::U64 guest = Clock::GuestNanos();
+
+            if (deadline == Timer::NO_DEADLINE) return false;
+
+            const Types::U64 due = deadline > guest ? deadline - guest : 0;
+            const Types::U64 passed = Clock::HostNanos() - hostMark;
+
+            // Short, because input and finished devices are looked at between two naps.
+            if (due > passed) std::this_thread::sleep_for(std::chrono::nanoseconds(std::min(due - passed, IDLE_NAP_NANOS)));
+
+            const Types::U64 host = Clock::HostNanos();
+
+            owed = std::max<Types::U64>(host - hostMark, 1u);
+            Advance(guest, owed);
+            owed = 0;
+            Mark(host);
+            Timer::Update();
+
+            return true;
+        }
+
+    private:
+        static constexpr Types::U64 MAX_OWED_NANOS = 2000000;
+        static constexpr Types::U64 IDLE_NAP_NANOS = 1000000;
+
+        Types::U64 limit = 0;
+        Types::U64 hostMark = 0;
+        Types::U64 guestMark = 0;
+        // Guest time still to come, held back by a timer that is due first.
+        Types::U64 owed = 0;
+        bool started = false;
+
+        bool Active()
+        {
+            if (limit == 0 || !gGuestIsUp.load(std::memory_order_relaxed)) return false;
+
+            if (!started)
+            {
+                started = true;
+                Mark(Clock::HostNanos());
+                LOG_INFO(Log::Category::Machine, "machine: the guest's clock follows the host's, with processors up to %llu times slower",
+                         static_cast<unsigned long long>(limit));
+            }
+
+            return true;
+        }
+
+        void Mark(Types::U64 host)
+        {
+            hostMark = host;
+            guestMark = Clock::GuestNanos();
+        }
+
+        void Advance(Types::U64 guest, Types::U64 nanos)
+        {
+            if (nanos == 0) return;
+
+            const Types::U64 deadline = Timer::NextFutureDeadlineNanos();
+            const Types::U64 step = deadline != Timer::NO_DEADLINE ? std::min(nanos, deadline > guest ? deadline - guest : 0) : nanos;
+
+            if (step == 0) return;
+
+            Clock::SkipTo(guest + step);
+            owed -= std::min(owed, step);
+        }
+    };
+}
+
+// Parallel rounds: each guest core has a host thread of its own. In a round every core that has work runs, all at the same time,
+// until the first of them has completed a slice; a core that sleeps joins as soon as an interrupt reaches it. The cores then
+// resume from one common time, so a core whose instructions cost the host more is simply a slower core. Between rounds only the
+// scheduler thread runs, and it does what must see the machine at rest (the slice hook with its snapshots and screenshots, the
+// timers of halted cores, the idle skip). Devices and secure calls take one lock.
+namespace
+{
+    constexpr Types::U32 PARALLEL_SLICE = 16384;
+    constexpr Types::U32 BARRIER_SPINS = 20000;
+
+    struct alignas(64) CoreWorker
+    {
+        std::atomic<Types::U32> ticket{0};
+        std::atomic<Types::U32> finished{0};
+        Types::U64 budget{0};
+        Types::U64 floor{0};
+        Machine::RunResult result{};
+        Types::U64 busyNanos{0};
+        std::thread thread;
+    };
+
+    // DM2Q_PARALLEL_STATS=1: where the host time of the parallel rounds goes, logged every few seconds.
+    struct ParallelStats
+    {
+        bool enabled;
+        Types::U64 since;
+        Types::U64 rounds;
+        Types::U64 slices;
+        Types::U64 instructions;
+        Types::U64 roundNanos;
+        Types::U64 busyNanos;
+        Types::U64 betweenNanos;
+        Types::U64 lockNanos;
+    };
+
+    constexpr Types::U64 STATS_PERIOD_NANOS = 5000000000ull;
+
+    void ReportStats(ParallelStats& stats, Types::U64 now)
+    {
+        const double seconds = static_cast<double>(now - stats.since) / 1e9;
+        const double rounds = stats.rounds != 0 ? static_cast<double>(stats.rounds) : 1.0;
+
+        LOG_INFO(Log::Category::Machine,
+                 "machine: parallel %.1f Minstr/s, %.0f rounds/s, %.2f slices and %.0f instructions a round, round %.0f us, "
+                 "%.2f host threads busy, between rounds %.1f us, device lock held up %.0f ms/s",
+                 static_cast<double>(stats.instructions) / seconds / 1e6, rounds / seconds, static_cast<double>(stats.slices) / rounds,
+                 static_cast<double>(stats.instructions) / rounds, static_cast<double>(stats.roundNanos) / rounds / 1e3,
+                 static_cast<double>(stats.busyNanos) / seconds / 1e9,
+                 static_cast<double>(stats.betweenNanos) / rounds / 1e3, static_cast<double>(Mmu::DeviceWaitNanos() - stats.lockNanos) / seconds / 1e6);
+
+        stats = {true, now, 0, 0, 0, 0, 0, 0, Mmu::DeviceWaitNanos()};
+    }
+
+    CoreWorker gWorkers[Types::NUM_CORES];
+    std::atomic<bool> gWorkersStop{false};
+    std::mutex gDeviceMutex;
+
+    Types::U32 AwaitChange(std::atomic<Types::U32>& word, Types::U32 seen)
+    {
+        for (Types::U32 spin = 0; spin < BARRIER_SPINS; ++spin)
+        {
+            const Types::U32 value = word.load(std::memory_order_acquire);
+            if (value != seen) return value;
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+
+        word.wait(seen, std::memory_order_acquire);
+
+        return word.load(std::memory_order_acquire);
+    }
+
+    void WorkerMain(Types::U32 index)
+    {
+        CoreWorker& worker = gWorkers[index];
+        Types::U32 seen = 0;
+
+        Mmu::PrepareCoreThread(index, &gDeviceMutex);
+        Decoder::PrepareThread();
+
+        while (true)
+        {
+            const Types::U32 ticket = AwaitChange(worker.ticket, seen);
+            if (ticket == seen) continue;
+
+            seen = ticket;
+            if (gWorkersStop.load(std::memory_order_acquire)) break;
+
+            Clock::EnterWorker(index, worker.floor);
+            Mmu::BeginSlice();
+            const Types::U64 began = Clock::HostNanos();
+            worker.result = ExecuteCore(index, worker.budget, true);
+            worker.busyNanos = Clock::HostNanos() - began;
+            Mmu::EndSlice();
+            Clock::LeaveWorker();
+
+            worker.finished.store(ticket, std::memory_order_release);
+        }
+
+        Decoder::ReleaseThread();
+    }
+
+    void WakeWorker(Types::U32 index)
+    {
+        gWorkers[index].ticket.fetch_add(1, std::memory_order_release);
+        gWorkers[index].ticket.notify_one();
+    }
+
+    void StartWorkers(Types::U32 coreCount)
+    {
+        gWorkersStop.store(false, std::memory_order_release);
+
+        for (Types::U32 index = 0; index < coreCount; ++index)
+        {
+            gWorkers[index].ticket.store(0, std::memory_order_relaxed);
+            gWorkers[index].finished.store(0, std::memory_order_relaxed);
+            gWorkers[index].thread = std::thread(WorkerMain, index);
+        }
+    }
+
+    void StopWorkers(Types::U32 coreCount)
+    {
+        gWorkersStop.store(true, std::memory_order_release);
+
+        for (Types::U32 index = 0; index < coreCount; ++index)
+        {
+            WakeWorker(index);
+            gWorkers[index].thread.join();
+        }
+    }
+
+    void Dispatch(Types::U32 index, Types::U64 budget)
+    {
+        gWorkers[index].budget = budget;
+        gWorkers[index].floor = Clock::AlignCore(index);
+        WakeWorker(index);
+    }
+
+    // What came out of the slices of one round.
+    struct Round
+    {
+        Types::U32 ranMask;
+        Types::U64 executed;
+        bool stopped;
+    };
+
+    void Collect(Types::U32 index, Machine::RunResult& result, Round& round, ParallelStats& stats)
+    {
+        const Machine::RunResult& slice = gWorkers[index].result;
+
+        AccumulateSlice(result, slice);
+        round.executed = round.executed + slice.instructionsRetired;
+        stats.slices += 1;
+        stats.busyNanos += gWorkers[index].busyNanos;
+
+        if (slice.halted ? slice.instructionsRetired > 1 : slice.instructionsRetired != 0) round.ranMask |= Types::U32(1) << index;
+        if (round.stopped) return;
+
+        const bool poweredOff = slice.exitReason == Types::EXIT_HALT && !gPowered[index];
+
+        if (Types::IsOk(slice.status) && (slice.exitReason == Types::EXIT_NONE || poweredOff))
+        {
+            if (poweredOff)
+            {
+                LOG_INFO(Log::Category::Cpu, "machine: core %u powered off at 0x%016llx", index, static_cast<unsigned long long>(slice.lastPc));
+            }
+
+            return;
+        }
+
+        result.status = slice.status;
+        result.exitReason = slice.exitReason;
+        result.stopReason = slice.stopReason;
+        result.stoppedCore = index;
+        round.stopped = true;
+    }
+
+    // Starts the cores in the mask, wakes the sleeping ones that an interrupt reaches meanwhile, and returns when none runs.
+    Round RunRound(Types::U32 mask, Types::U32 sleeping, Types::U64 budget, Machine::RunResult& result, ParallelStats& stats)
+    {
+        Round round = {};
+        Types::U32 running = mask;
+        bool stopping = false;
+
+        Clock::BeginParallelRound();
+        gRoundStop.store(false, std::memory_order_release);
+
+        for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
+        {
+            if (((mask >> index) & 1u) != 0) Dispatch(index, budget);
+        }
+
+        while (running != 0)
+        {
+            for (Types::U32 index = 0; index < Types::NUM_CORES; ++index)
+            {
+                const Types::U32 bit = Types::U32(1) << index;
+
+                if ((running & bit) != 0)
+                {
+                    if (gWorkers[index].finished.load(std::memory_order_acquire) != gWorkers[index].ticket.load(std::memory_order_relaxed)) continue;
+
+                    running &= ~bit;
+                    Collect(index, result, round, stats);
+
+                    if (gRunState[index].halted && gPowered[index]) sleeping |= bit;
+                    else if (!stopping)
+                    {
+                        stopping = true;
+                        gRoundStop.store(true, std::memory_order_release);
+
+                        for (Types::U32 other = 0; other < Types::NUM_CORES; ++other)
+                        {
+                            if (((running >> other) & 1u) != 0) Exception::SetAttention(other, true);
+                        }
+                    }
+                }
+                else if (!stopping && (sleeping & bit) != 0 && CoreIsWakeable(index, 0))
+                {
+                    sleeping &= ~bit;
+                    running |= bit;
+                    Dispatch(index, budget);
+                }
+            }
+
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+
+        Clock::EndParallelRound();
+
+        return round;
+    }
+
+    // The debugging options look at one instruction at a time across all cores, and the secure world is entered core by core.
+    bool ParallelPossible()
+    {
+        const char* requested = std::getenv("DM2Q_PARALLEL");
+
+        return requested != nullptr && requested[0] == '1' && gConfig.coreCount > 1 && gConfig.breakPc == 0 && gConfig.traceFromPc == 0 &&
+               !gConfig.surveyCpuGaps && !gTraceInstructions && !gTraceRing && !Exception::El3Implemented() &&
+               Clock::CurrentMode() == Clock::Mode::InstructionDriven;
+    }
+
+    void RunParallel(Machine::RunResult& result, Types::U64 maxInstructions, Types::U32 coreCount)
+    {
+        const char* sliceText = std::getenv("DM2Q_PARALLEL_SLICE");
+        const Types::U64 requestedSlice = sliceText != nullptr ? std::strtoull(sliceText, nullptr, 0) : 0;
+        const Types::U64 slice = requestedSlice != 0 ? requestedSlice : PARALLEL_SLICE;
+        Types::U64 executed = 0;
+        Types::U64 barrenRounds = 0;
+        Types::U32 ranMask = 0;
+        Types::U64 roundEnd = Clock::HostNanos();
+        ParallelStats stats = {std::getenv("DM2Q_PARALLEL_STATS") != nullptr, roundEnd, 0, 0, 0, 0, 0, 0, 0};
+        HostPace pace;
+
+        LOG_INFO(Log::Category::Machine, "machine: %u guest cores run in parallel, %llu instructions a round", coreCount,
+                 static_cast<unsigned long long>(slice));
+
+        while (true)
+        {
+            // The scheduler thread translates only for diagnostics: it takes no part in TLB maintenance and starts afresh.
+            Mmu::InvalidateAll();
+
+            if (gSliceHook != nullptr && !gSliceHook(gSliceContext, 0))
+            {
+                result.hookStopped = true;
+                result.stopReason = "a slice hook requested a stop";
+                return;
+            }
+
+            if (maxInstructions != 0 && executed >= maxInstructions) return;
+
+            Timer::Update();
+
+            Types::U32 mask = 0;
+            Types::U32 sleeping = 0;
+            Types::U32 count = 0;
+
+            for (Types::U32 index = 0; index < coreCount; ++index)
+            {
+                const Types::U32 bit = Types::U32(1) << index;
+
+                // Every core starts the round at the time of the one that is furthest.
+                Clock::ParkCore(index);
+
+                if (!gPowered[index]) continue;
+
+                if (!CoreIsWakeable(index, ranMask))
+                {
+                    sleeping = sleeping | bit;
+                    continue;
+                }
+
+                mask = mask | bit;
+                count = count + 1;
+            }
+
+            Types::U64 budget = slice;
+
+            if (maxInstructions != 0 && count != 0) budget = std::min(budget, std::max<Types::U64>(1, (maxInstructions - executed) / count));
+
+            result.schedulerRounds = result.schedulerRounds + 1;
+
+            const Types::U64 roundStart = Clock::HostNanos();
+            Round round = {};
+
+            if (mask != 0) round = RunRound(mask, sleeping, budget, result, stats);
+
+            ranMask = round.ranMask;
+            executed = executed + round.executed;
+
+            if (stats.enabled)
+            {
+                stats.betweenNanos += roundStart - roundEnd;
+                roundEnd = Clock::HostNanos();
+                stats.roundNanos += roundEnd - roundStart;
+                stats.rounds += 1;
+                stats.instructions += round.executed;
+
+                if (roundEnd - stats.since >= STATS_PERIOD_NANOS) ReportStats(stats, roundEnd);
+            }
+
+            if (round.stopped) return;
+
+            if (ranMask != 0)
+            {
+                barrenRounds = 0;
+                pace.AfterRound();
+                continue;
+            }
+
+            if (Machine::PoweredCoreCount() == 0)
+            {
+                result.exitReason = Types::EXIT_HALT;
+                result.stopReason = "every core is powered off";
+                return;
+            }
+
+            bool allHalted = true;
+
+            for (Types::U32 index = 0; index < coreCount; ++index)
+            {
+                if (gPowered[index] && !gRunState[index].halted) allHalted = false;
+            }
+
+            if (allHalted)
+            {
+                if (pace.WhileIdle())
+                {
+                    barrenRounds = 0;
+                    result.idleEvents = result.idleEvents + 1;
+                    continue;
+                }
+
+                if (!SystemIdle(result, barrenRounds)) return;
+                continue;
+            }
+
+            barrenRounds = barrenRounds + 1;
+
+            if (barrenRounds < IDLE_BARREN_LIMIT) continue;
+
+            result.exitReason = Types::EXIT_HALT;
+            result.stopReason = "no powered core makes progress";
+            return;
+        }
+    }
 }
 
 Machine::RunResult Machine::RunSystem(Types::U64 maxInstructions)
@@ -4085,6 +4826,20 @@ Machine::RunResult Machine::RunSystem(Types::U64 maxInstructions)
     Types::U64 barrenRounds = 0;
     Types::U32 ranMask = 0;
     bool running = true;
+
+    if (ParallelPossible())
+    {
+        Interpreter::SetParallel(true);
+        gParallelRun = true;
+        StartWorkers(coreCount);
+        RunParallel(result, maxInstructions, coreCount);
+        StopWorkers(coreCount);
+        gParallelRun = false;
+        Interpreter::SetParallel(false);
+        Mmu::InvalidateAll();
+        Machine::InvalidateMmuMirror();
+        running = false;
+    }
 
     while (running)
     {
@@ -4200,6 +4955,9 @@ Machine::RunResult Machine::RunSystem(Types::U64 maxInstructions)
 
         if (!SystemIdle(result, barrenRounds)) break;
     }
+
+    if (GuestProfileEnabled()) PrintGuestProfile();
+    if (std::getenv("DM2Q_CORE_REPORT") != nullptr) PrintCoreReport(coreCount);
 
     result.guestNanos = Clock::GuestNanos();
     result.idleNanos = Clock::SkippedNanos() - startSkipped;

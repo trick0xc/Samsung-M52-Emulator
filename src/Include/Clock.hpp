@@ -52,8 +52,21 @@ namespace Clock
     void SelectCore(Types::U32 coreIndex);
     void ParkCore(Types::U32 coreIndex);
     Types::U32 ActiveCore();
+
+    // Parallel rounds: the scheduler thread brackets a round, each worker enters with the core it runs.
+    void BeginParallelRound();
+    void EndParallelRound();
+    void EnterWorker(Types::U32 coreIndex, Types::U64 floor);
+    void LeaveWorker();
+    // Brings a core that is not running up to the time of the furthest other one, and returns that time.
+    Types::U64 AlignCore(Types::U32 coreIndex);
     Types::U64 CorePosition(Types::U32 coreIndex);
     Types::U64 ElapsedInstructions();
+    // The smallest ElapsedInstructions() at which GuestNanos() reaches nanos, so a hot loop can compare instruction counts
+    // instead of converting the count to nanoseconds after every instruction. NO_RETIRED_THRESHOLD when the clock is not
+    // instruction driven (wall clock, or not initialised): the caller then has to keep asking GuestNanos().
+    static constexpr Types::U64 NO_RETIRED_THRESHOLD = ~0ULL;
+    Types::U64 RetiredAtNanos(Types::U64 nanos);
 
     Types::U64 HostNanos();
     Types::U32 AchievedRatioPerMille();

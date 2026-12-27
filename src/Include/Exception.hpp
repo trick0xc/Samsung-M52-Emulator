@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "Types.hpp"
 #include "CpuState.hpp"
 
@@ -62,6 +64,24 @@ namespace Exception
     bool HasPendingInterrupt(const CpuState::Core& core);
     // How many exceptions the core has entered: compare two readings to see whether a step took one.
     Types::U64 EntryCount(Types::U32 coreIndex);
+
+    // The per-core words the interpreter polls after every instruction, so it can read them without a call.
+    struct CoreSignals
+    {
+        const std::atomic<Types::U8>* pendingIrq;
+        const std::atomic<Types::U8>* pendingFiq;
+        const std::atomic<Types::U64>* entries;
+        const std::atomic<Types::U8>* attention;
+    };
+
+    // The word at pendingIrq holds the three flags, a byte each.
+    static constexpr Types::U32 SIGNAL_WORD_MASK = 0x00FFFFFFu;
+
+    CoreSignals Signals(Types::U32 coreIndex);
+
+    // Asks a core that runs on another host thread to look at its TLB mailbox before its next instruction.
+    void SetAttention(Types::U32 coreIndex, bool raised);
+    bool Attention(Types::U32 coreIndex);
     void DeliverPending(CpuState::Core& core);
 
     Types::Status Eret(CpuState::Core& core);

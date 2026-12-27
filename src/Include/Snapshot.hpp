@@ -62,6 +62,8 @@ namespace Snapshot
         Ddrss,
         Bluetooth,
         Usb,
+        LpassAudio,
+        Apr,
         Count
     };
 
@@ -156,4 +158,10 @@ namespace Snapshot
 
     Types::U64 HashBytes(Types::U64 seed, const void* bytes, Types::U64 length);
     Types::Status CloneFile(const char* sourcePath, const char* destinationPath);
+
+    bool RequestSave(const char* path);
+    // Returns true when it wrote a requested snapshot.
+    bool ServiceSaveRequest();
+    // A request nobody has served yet.
+    bool SaveRequestPending();
 }

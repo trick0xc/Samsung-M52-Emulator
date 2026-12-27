@@ -189,22 +189,37 @@ bool Irq::SaveState(Irq::SavedLine* destination, Types::U32 capacity)
     return true;
 }
 
+// As linhas casam pelo número da interrupção, não pela posição: um dispositivo novo no emulador acrescenta linhas, e um snapshot
+// de antes dele continua valendo (as linhas que ele não conhece ficam em repouso). Uma linha do snapshot sem par é recusada.
 bool Irq::RestoreState(const Irq::SavedLine* source, Types::U32 count)
 {
     if (!source && count != 0) return false;
-    if (count != lineCount.load(std::memory_order_acquire)) return false;
+
+    const Types::U32 live = lineCount.load(std::memory_order_acquire);
+
+    if (count > live) return false;
+
+    Types::U32 target[MAX_LINES + 1] = {};
+    bool used[MAX_LINES + 1] = {};
 
     for (Types::U32 index = 0; index < count; ++index)
     {
-        const LineState& entry = lines[index + 1];
+        for (Types::U32 line = 1; line <= live && target[index] == 0; ++line)
+        {
+            if (used[line] || lines[line].interruptId != source[index].interruptId || lines[line].coreIndex != source[index].coreIndex) continue;
 
-        if (entry.interruptId != source[index].interruptId) return false;
-        if (entry.coreIndex != source[index].coreIndex) return false;
+            used[line] = true;
+            target[index] = line;
+        }
+
+        if (target[index] == 0) return false;
     }
 
+    for (Types::U32 line = 1; line <= live; ++line) lines[line].level.store(false, std::memory_order_relaxed);
+
     for (Types::U32 index = 0; index < count; ++index)
     {
-        lines[index + 1].level.store(source[index].level != 0, std::memory_order_relaxed);
+        lines[target[index]].level.store(source[index].level != 0, std::memory_order_relaxed);
     }
 
     return true;

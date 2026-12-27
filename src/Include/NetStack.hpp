@@ -37,5 +37,9 @@ namespace NetStack
     void SendFromGuest(const Types::U8* frame, Types::U32 length);
     Types::U32 ReceiveForGuest(Types::U8* frame, Types::U32 capacity);
     bool Pending();
+    // For an idle guest: while it is in an exchange with the network, waits up to that long for a frame for it and returns
+    // how long that took; 0 when there is nothing to wait for. A guest that skipped its idle time instead would run its
+    // timeouts down before an answer could cross the real network.
+    Types::U64 AwaitFrame(Types::U64 nanos);
     Stats Snapshot();
 }

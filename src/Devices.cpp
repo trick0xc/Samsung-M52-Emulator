@@ -1,9 +1,9 @@
 #include "Devices.hpp"
 #include "Touchscreen.hpp"
 #include "Pdc.hpp"
-#include "Pcie.hpp"
 #include "Camera.hpp"
 #include "Refgen.hpp"
+#include "LpassAudio.hpp"
 #include "Qtimer.hpp"
 #include "Ddrss.hpp"
 #include "Qca6490.hpp"
@@ -207,7 +207,8 @@ static const char* const MODULE_NAMES[Devices::MODULE_COUNT] =
     "Shrm",
     "Ddrss",
     "Bluetooth",
-    "Usb"
+    "Usb",
+    "LpassAudio"
 };
 
 static_assert(sizeof(MODULE_NAMES) / sizeof(MODULE_NAMES[0]) == Devices::MODULE_COUNT,
@@ -555,6 +556,22 @@ static Types::U32 GeniI2cRegionCount()
 #endif
 }
 
+static Types::Status InitialiseLpassAudio()
+{
+#if defined(DM2Q_SOC_YUPIK)
+    return LpassAudio::Initialise();
+#else
+    return Types::Status::Ok;
+#endif
+}
+
+static void ShutdownLpassAudio()
+{
+#if defined(DM2Q_SOC_YUPIK)
+    LpassAudio::Shutdown();
+#endif
+}
+
 static Types::Status InitialiseModule(Devices::Module module)
 {
     switch (module)
@@ -588,6 +605,7 @@ static Types::Status InitialiseModule(Devices::Module module)
         case Devices::Module::Ddrss: return Ddrss::Initialise();
         case Devices::Module::Bluetooth: return Qca6490::Initialise(Qca6490::DefaultConfig());
         case Devices::Module::Usb: return UsbHost::Initialise(UsbHost::DefaultConfig());
+        case Devices::Module::LpassAudio: return InitialiseLpassAudio();
         case Devices::Module::Count: return Types::Status::InvalidArgument;
     }
 
@@ -627,6 +645,7 @@ static void ShutdownModule(Devices::Module module)
         case Devices::Module::Ddrss: Ddrss::Shutdown(); return;
         case Devices::Module::Bluetooth: Qca6490::Shutdown(); return;
         case Devices::Module::Usb: UsbHost::Shutdown(); return;
+        case Devices::Module::LpassAudio: ShutdownLpassAudio(); return;
         case Devices::Module::Count: return;
     }
 }
@@ -749,6 +768,9 @@ bool Devices::ModuleIsPresent(Devices::Module module)
     if (module == Devices::Module::KgslSmmu) return DEVICES_HAS_KGSL_SMMU != 0;
     if (module == Devices::Module::Gpu) return DEVICES_HAS_GPU != 0;
     if (module == Devices::Module::GeniI2c) return DEVICES_HAS_GENI_I2C != 0;
+#if !defined(DM2Q_SOC_YUPIK)
+    if (module == Devices::Module::LpassAudio) return false;
+#endif
 
     return true;
 }
@@ -778,7 +800,7 @@ Types::U32 Devices::ModuleRegionCount(Devices::Module module)
         case Devices::Module::GeniI2c: return GeniI2cRegionCount();
         case Devices::Module::Touchscreen: return 1;
         case Devices::Module::Pdc: return 1;
-        case Devices::Module::Wlan: return Pcie::REGION_COUNT;
+        case Devices::Module::Wlan: return Wlan::REGION_COUNT;
         case Devices::Module::Camera: return Camera::RegionCount();
         case Devices::Module::Refgen: return Refgen::RegionCount();
         case Devices::Module::Xpu: return Xpu::RegionCount();
@@ -788,6 +810,7 @@ Types::U32 Devices::ModuleRegionCount(Devices::Module module)
         case Devices::Module::Ddrss: return Ddrss::RegionCount();
         case Devices::Module::Bluetooth: return Qca6490::RegionCount();
         case Devices::Module::Usb: return UsbHost::RegionCount();
+        case Devices::Module::LpassAudio: return LpassAudio::REGION_COUNT;
         case Devices::Module::Count: return 0;
     }
 

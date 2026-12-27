@@ -167,8 +167,14 @@ namespace Machine
     static constexpr const char* COMPATIBLE_PROPERTY = "compatible";
     static constexpr const char* REDISTRIBUTOR_STRIDE_PROPERTY = "redistributor-stride";
     static constexpr const char* GIC_V3_COMPATIBLE = "arm,gic-v3";
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 devicetree paths for the same nodes.
+    static constexpr const char* TIMER_NODE_PATH = "/soc/timer@17c20000";
+    static constexpr const char* APPS_RSC_NODE_PATH = "/soc/rsc@18200000";
+#else
     static constexpr const char* TIMER_NODE_PATH = "/soc/timer@17420000";
     static constexpr const char* APPS_RSC_NODE_PATH = "/soc/apps_rsc@17a00000";
+#endif
     static constexpr const char* POWER_DOMAINS_PROPERTY = "power-domains";
     static constexpr const char* UFS_NODE_PATH = "/soc/ufshc@1d84000";
     static constexpr const char* IOMMUS_PROPERTY = "iommus";
@@ -186,7 +192,12 @@ namespace Machine
     static constexpr const char* VDD_HBA_REGULATOR_LABEL = "dummy-vdd-hba";
     static constexpr const char* VDD_HBA_SUPPLY_PROPERTY = "vdd-hba-supply";
     static constexpr const char* UFS_PHY_NODE_PATH = "/soc/ufsphy_mem@1d80000";
+#if defined(DM2Q_SOC_YUPIK)
+    // The high-speed UART node that shares the console's serial engine (0x994000 on the M52).
+    static constexpr const char* HS_UART_NODE_PATH = "/soc/qcom,qup_hsuart@994000";
+#else
     static constexpr const char* HS_UART_NODE_PATH = "/soc/qcom,qupv3_1_geni_se@ac0000/qcom,qup_hsuart@a9c000";
+#endif
     static constexpr const char* SCMI_NODE_PATH = "/soc/qcom,scmi";
     static constexpr const char* VIDC_NODE_PATH = "/soc/qcom,vidc@aa00000";
     static constexpr const char* VDDA_PHY_REGULATOR_NODE = "dummy-vdda-phy-regulator";
@@ -245,8 +256,15 @@ namespace Machine
         "firmware_class.path=/vendor/firmware_mnt/image firmware_class.timeout=1";
     static constexpr const char* ADB_COMMAND_LINE_EXTRA =
         "qcom_geni_serial.con_enabled=1 androidboot.console=ttyMSM0 androidboot.serialno=DM2QEMU0001";
+#if defined(DM2Q_SOC_YUPIK)
+    // Painel e lcd_id que o bootloader do M52 passa ao kernel (cmdline do aparelho, M526BXXS7CYD2):
+    // painel SW83109 (BF067XMM), id 0x010005.
+    static constexpr const char* SAMSUNG_BOOTLOADER_COMMAND_LINE_EXTRA =
+        "msm_drm.dsi_display0=ss_dsi_panel_SW83109_BF067XMM_FHD: msm_drm.lcd_id=010005 sec_common_fn.lcd_id=010005";
+#else
     static constexpr const char* SAMSUNG_BOOTLOADER_COMMAND_LINE_EXTRA =
         "msm_drm.dsi_display0=DM2_S6E3FAC_AMB655AY01:config0 msm_drm.lcd_id=800005";
+#endif
     static constexpr const char* WARM_RESET_COMMAND_LINE_EXTRA = "androidboot.bootreason=reboot";
     static constexpr Types::U32 PMIC_RETAINED_SID = 0;
     static constexpr Types::U32 PMIC_PON_PBS_PERIPH = 0x08;
@@ -333,6 +351,12 @@ namespace Machine
 
     Types::U64 FurthestPc(Types::U32 coreIndex);
     const char* ExitReasonName(Types::U32 exitReason);
+
+    // Somebody can use the guest now: it has finished starting, or it was restored. With DM2Q_REALTIME=N (parallel rounds only)
+    // its clock follows the host's from here on. While the host cannot keep up the guest sees processors up to N times slower
+    // instead of a world in slow motion, and while it has nothing to do its time no longer jumps ahead.
+    void GuestIsUp();
+    bool GuestUp();
 
     Types::Status SetSliceHook(SliceHook hook, void* context);
     void ClearSliceHook();

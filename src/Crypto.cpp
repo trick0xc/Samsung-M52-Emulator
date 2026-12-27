@@ -1,4 +1,8 @@
 #include "Crypto.hpp"
+
+#if defined(__AES__) && defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include "HostOs.hpp"
 
 #include <cstring>
@@ -810,6 +814,31 @@ void Crypto::AesDecryptBlock(const Crypto::AesKeySchedule& schedule, const Types
     state = veorq_u8(state, vld1q_u8(schedule.roundKeys));
 
     vst1q_u8(output, state);
+}
+
+#elif defined(__AES__) && defined(__x86_64__)
+
+void Crypto::AesEncryptBlock(const Crypto::AesKeySchedule& schedule, const Types::U8* input, Types::U8* output)
+{
+    const auto* keys = reinterpret_cast<const __m128i*>(schedule.roundKeys);
+    __m128i state = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(input)), _mm_loadu_si128(keys));
+
+    for (Types::U32 round = 1; round < schedule.rounds; ++round) state = _mm_aesenc_si128(state, _mm_loadu_si128(keys + round));
+
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(output), _mm_aesenclast_si128(state, _mm_loadu_si128(keys + schedule.rounds)));
+}
+
+void Crypto::AesDecryptBlock(const Crypto::AesKeySchedule& schedule, const Types::U8* input, Types::U8* output)
+{
+    const auto* keys = reinterpret_cast<const __m128i*>(schedule.roundKeys);
+    __m128i state = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(input)), _mm_loadu_si128(keys + schedule.rounds));
+
+    for (Types::U32 round = schedule.rounds - 1; round >= 1; --round)
+    {
+        state = _mm_aesdec_si128(state, _mm_aesimc_si128(_mm_loadu_si128(keys + round)));
+    }
+
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(output), _mm_aesdeclast_si128(state, _mm_loadu_si128(keys)));
 }
 
 #else

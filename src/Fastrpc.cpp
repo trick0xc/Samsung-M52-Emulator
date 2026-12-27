@@ -26,6 +26,8 @@ static Fastrpc::Process gProcesses[Fastrpc::MAX_PROCESSES];
 static Fastrpc::Module gModules[Fastrpc::MAX_MODULES];
 static Types::U32 gNextHandle = Fastrpc::FIRST_MODULE_HANDLE;
 static Types::U32 gLogged = 0;
+// SMMU stream of context bank 0 of the DSP whose message is being served; a bank number is added to it.
+static Types::U32 gStreamBase = Fastrpc::ADSP_STREAM_BASE;
 
 static Types::U32 Load32(const Types::U8* bytes)
 {
@@ -187,7 +189,7 @@ static bool CopyIova(Types::U64 iova, Types::U8* bytes, Types::U32 length, bool 
         Types::GuestPhys physical = address;
 
         if (address > Fastrpc::IOVA_MASK) return false;
-        if (bank != 0 && Smmu::TranslateStream(Fastrpc::ADSP_STREAM_BASE | bank, address, physical) != Smmu::Mapping::Translated) return false;
+        if (bank != 0 && Smmu::TranslateStream(gStreamBase | bank, address, physical) != Smmu::Mapping::Translated) return false;
 
         const Types::Status status = write ? Memory::WriteBlock(physical, bytes + done, chunk) : Memory::ReadBlock(physical, bytes + done, chunk);
 
@@ -380,11 +382,14 @@ void Fastrpc::Reset()
     gLogged = 0;
 }
 
-Types::U32 Fastrpc::Invoke(const Types::U8* message, Types::U32 length, Fastrpc::Reply* replies, Types::U32 capacity)
+Types::U32 Fastrpc::Invoke(Fastrpc::Dsp dsp, const Types::U8* message, Types::U32 length, Fastrpc::Reply* replies, Types::U32 capacity)
 {
     if (message == nullptr || replies == nullptr || capacity == 0 || length < Fastrpc::MESSAGE_BYTES) return 0;
 
-    const Types::U32 pid = Load32(message);
+    // The same process can use both DSPs: what the compute DSP holds for it is kept apart.
+    const Types::U32 pid = Load32(message) | (dsp == Fastrpc::Dsp::Compute ? Fastrpc::COMPUTE_PID_FLAG : 0u);
+
+    gStreamBase = dsp == Fastrpc::Dsp::Compute ? Fastrpc::CDSP_STREAM_BASE : Fastrpc::ADSP_STREAM_BASE;
     const Types::U64 context = Load64(message + Fastrpc::CONTEXT_OFFSET);
     const Types::U32 handle = Load32(message + Fastrpc::HANDLE_OFFSET);
     const Types::U32 scalars = Load32(message + Fastrpc::SCALARS_OFFSET);

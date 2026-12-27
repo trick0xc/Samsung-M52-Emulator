@@ -551,6 +551,24 @@ namespace Decoder
         FcvtauVec,
         FaddpScalar,
 
+        SqrdmlahVec,
+        SqrdmlshVec,
+        SqrdmlahElem,
+        SqrdmlshElem,
+        FmlalVec,
+        FmlslVec,
+        FmlalElem,
+        FmlslElem,
+        FmaxnmpVec,
+        FminnmpVec,
+        FrecpxVec,
+        UrecpeVec,
+        UrsqrteVec,
+        SuqaddVec,
+        UsqaddVec,
+        FcvtxnVec,
+        FcvtxnScalar,
+
         Sha512h,
         Sha512h2,
         Sha512su0,
@@ -683,4 +701,33 @@ namespace Decoder
     const char* OpName(Op op);
 
     const Instruction* DecodeCached(Types::U32 raw);
+    // The same decode, cached by where the instruction sits (its host or physical address) instead of a hash of the word:
+    // neighbouring instructions take neighbouring lines, so a hot loop stays in the host's caches. The tag is still the
+    // word, and decoding depends on the word alone, so any line that matches is the right one.
+    const Instruction* DecodeCachedAt(Types::U64 location, Types::U32 raw);
+
+    // One decoded word. The line is chosen by where the word lives, and "tag" is the word itself, so modified code misses.
+    struct alignas(64) Line
+    {
+        Types::U32 tag;
+        bool valid;
+        Instruction instruction;
+    };
+
+    static constexpr Types::U32 CACHE_BITS = 16;
+    extern Line cacheLines[1u << CACHE_BITS];
+    extern thread_local Line* threadLines;
+
+    // Gives the calling thread its own decode cache.
+    void PrepareThread();
+    void ReleaseThread();
+
+    inline const Instruction* DecodeAt(const Line* lines, Types::U64 location, Types::U32 raw)
+    {
+        const Line& line = lines[static_cast<Types::U32>(location >> 2) & ((1u << CACHE_BITS) - 1u)];
+
+        if (__builtin_expect(line.valid && line.tag == raw, 1)) return &line.instruction;
+
+        return DecodeCachedAt(location, raw);
+    }
 }

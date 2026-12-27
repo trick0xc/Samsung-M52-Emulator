@@ -6,7 +6,87 @@
 
 namespace GeniI2c
 {
+#if defined(DM2Q_SOC_YUPIK)
+    // Os seis qcom,i2c-geni ativos da dtb do M52 (reg e interrupts SPI de cada nó). Nenhum escravo do S23 entra aqui.
+    // O registro do motor GENI que o driver do M52 usa é o mesmo do modelo: protocolo em 0x68 ((v >> 8) & 0xff == 3),
+    // GENI_IF_DISABLE_RO 0x64 == 0 escolhe FIFO/SE-DMA em vez de GSI (a dtb declara dmas no GPI, mas o modo sai daqui),
+    // M_CMD0 0x600, M_IRQ_STATUS/CLEAR 0x610/0x618, FIFO 0x700/0x780, DMA 0xC30..0xD44, HW_PARAM_0 0xE24 (desmontagem
+    // de geni_i2c_prepare, get_se_proto, geni_setup_m_cmd, geni_i2c_irq e geni_se_tx_dma_prep do kernel do M52).
+    static constexpr Types::U32 BUS_COUNT = 6;
+
+    struct BusLayout
+    {
+        Types::U64 base;
+        Types::U32 spi;
+        const char* name;
+    };
+
+    static constexpr BusLayout M52_BUSES[BUS_COUNT] = {
+        { 0x00980000ull, 0x259, "geni-i2c-980000" },
+        { 0x00984000ull, 0x25A, "geni-i2c-984000" },
+        { 0x0098C000ull, 0x25C, "geni-i2c-98c000" },
+        { 0x00A80000ull, 0x161, "geni-i2c-a80000" },
+        { 0x00A84000ull, 0x162, "geni-i2c-a84000" },
+        { 0x00A94000ull, 0x166, "geni-i2c-a94000" },
+    };
+
+    static constexpr Types::U32 SM5714_MFD_BUS = 2;
+    static constexpr Types::U32 SM5714_USBPD_BUS = 3;
+    static constexpr Types::U32 TOUCH_BUS = 5;
+    // NXP TFA9878 speaker amplifier (tfa98xx@34): 8-bit register numbers, 16-bit big-endian values. The sound card needs it:
+    // machine_dlkm.ko ties the Quinary MI2S to "tfa98xx.18-0034". Revision: the phone's dmesg, "device specific (0x1a78)".
+    static constexpr Types::U32 AMPLIFIER_BUS = 1;
+    static constexpr Types::U8 TFA9878_ADDRESS = 0x34;
+    // Bit fields from tfa9878_bit_names in snd-soc-tfa98xx.ko: 0x00 PWDN(0) I2CR(1) AMPE(3), 0x10 DCOCPOK(1) OTDS(2) UVDS(4) CLKS(6),
+    // 0x13 OCPOxx(0-3) OVDS(8) MANOPER(15), 0x14 MANSTATE(3-6), 0xF0 MTPOTC(0) MTPEX(1), 0xF5 R25C in milliohms.
+    static constexpr Types::U32 TFA9878_REG_CONTROL = 0x00;
+    static constexpr Types::U32 TFA9878_POWER_DOWN = 1u << 0;
+    static constexpr Types::U32 TFA9878_RESET = 1u << 1;
+    static constexpr Types::U32 TFA9878_AMPLIFIER = 1u << 3;
+    static constexpr Types::U32 TFA9878_REG_STATUS = 0x10;
+    static constexpr Types::U32 TFA9878_STATUS_GOOD = 0x16;
+    static constexpr Types::U32 TFA9878_STATUS_CLOCKS = 1u << 6;
+    static constexpr Types::U32 TFA9878_REG_STATUS_POWER = 0x13;
+    static constexpr Types::U32 TFA9878_STATUS_POWER_GOOD = 0x10F;
+    static constexpr Types::U32 TFA9878_STATUS_OPERATING = 1u << 15;
+    static constexpr Types::U32 TFA9878_REG_MANAGER = 0x14;
+    static constexpr Types::U32 TFA9878_MANAGER_OPERATING = 9u << 3;
+    static constexpr Types::U32 TFA9878_REG_CALIBRATED = 0xF0;
+    static constexpr Types::U32 TFA9878_CALIBRATED = 0x3;
+    static constexpr Types::U32 TFA9878_REG_IMPEDANCE = 0xF5;
+    static constexpr Types::U32 TFA9878_IMPEDANCE_MILLIOHMS = 5685;
+    static constexpr Types::U32 TFA9878_REG_REVISION = 0x03;
+    static constexpr Types::U32 TFA9878_REVISION = 0x1A78;
+    static constexpr Types::U8 SM5714_USBPD_ADDRESS = 0x33;
+    // Linha INT do usbpd-sm5714 (usbpd,usbpd_int = <&tlmm 140 0>). O driver pede IRQF_TRIGGER_LOW | IRQF_ONESHOT
+    // (0x2008): em repouso a linha tem que estar alta (dreno aberto com pull-up), senão é uma tempestade de IRQ.
+    static constexpr Types::U32 SM5714_USBPD_INT_GPIO = 140;
+
+    // STUB MÍNIMO do SM5714 (PD/CC) do M52, não emulação do carregador. O sm5714_check_cc_state do kernel faz
+    // "Do soft reset" e chama sm5714_usbpd_reg_init, que chama de novo o check_cc_state, a menos que leia esta
+    // assinatura: (0x17 | 2) == 3, 0x1C == 0x98, 0x1D == 0x08. Qualquer leitura com erro ou valor diferente
+    // reativa a recursão, e o sintoma é "kernel stack overflow", não erro de I2C. O resto lê 0 (nada conectado,
+    // sem PD) e as escritas ficam guardadas.
+    // Nomes e papel dos registradores pela fonte (drivers/usb/typec/sm/sm5714/sm5714_typec.{c,h}, espelho Mesa-Labs):
+    // 0x18 FACTORY (RID): 0x07 = REG_RID_OPEN, nada conectado; com ele a probe faz 0x17 |= 0x02 (JIGON 0x01 -> 0x03).
+    // 0x29 CC_CNTL1: 0x45 no power-on (SNK only; o irq thread trata 0x45 como "surge reset"), o reg_init grava 0x41.
+    // 0x1B SYS_CNTL: 0x80 é o soft reset do driver; o stub volta aos valores iniciais.
+    // 0x1C COMP_CNTL e 0x1D CLK_CNTL: o driver só lê; 0x98/0x08 são valores que o chip apresenta sozinho.
+    static constexpr Types::U32 SM5714_REG_JIGON = 0x17;
+    static constexpr Types::U32 SM5714_REG_FACTORY = 0x18;
+    static constexpr Types::U32 SM5714_REG_SYS_CNTL = 0x1B;
+    static constexpr Types::U32 SM5714_REG_COMP = 0x1C;
+    static constexpr Types::U32 SM5714_REG_CLK = 0x1D;
+    static constexpr Types::U32 SM5714_REG_CC_CNTL1 = 0x29;
+    static constexpr Types::U32 SM5714_JIGON_VALUE = 0x01;
+    static constexpr Types::U32 SM5714_RID_OPEN = 0x07;
+    static constexpr Types::U32 SM5714_COMP_VALUE = 0x98;
+    static constexpr Types::U32 SM5714_CLK_VALUE = 0x08;
+    static constexpr Types::U32 SM5714_CC_CNTL1_POWER_ON = 0x45;
+    static constexpr Types::U32 SM5714_SOFT_RESET = 0x80;
+#else
     static constexpr Types::U32 BUS_COUNT = 9;
+#endif
     static constexpr Types::U32 HAPTICS_BUS = 0;
     static constexpr Types::U32 CIRRUS_AMP_BUS = 1;
     static constexpr Types::U32 IFPMIC_BUS = 2;
@@ -162,7 +242,16 @@ namespace GeniI2c
         Max77705Debug,
         K250a,
         CameraModule,
-        Eusb2Repeater
+        Eusb2Repeater,
+        Sm5714Usbpd,
+        // M52: carregador, MUIC e medidor de carga do SM5714 (Sm5714.hpp).
+        Sm5714Charger,
+        Sm5714Muic,
+        Sm5714Fuelgauge,
+        // M52: touch controller (SynapticsTcm.hpp).
+        SynapticsTcm,
+        // M52: speaker amplifier.
+        Tfa9878
     };
 
     static constexpr Types::U32 CS40L26_DEVID_REG = 0x0000;

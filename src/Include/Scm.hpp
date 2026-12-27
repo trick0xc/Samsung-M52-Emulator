@@ -156,6 +156,19 @@ namespace Scm
     static constexpr Types::U32 TOS_SMCINVOKE_CB_RSP = 0x01;
     static constexpr Types::U32 TOS_SMCINVOKE_INVOKE = 0x02;
 
+    static constexpr Types::U32 TOS_SVC_LISTENER = 0x02;
+    static constexpr Types::U32 TOS_LISTENER_REGISTER = 0x01;
+    static constexpr Types::U32 TOS_LISTENER_DEREGISTER = 0x02;
+    static constexpr Types::U32 TOS_LISTENER_RESPONSE = 0x03;
+    static constexpr Types::U32 TOS_LISTENER_RESPONSE_WHITELIST = 0x05;
+    static constexpr Types::U32 TOS_LISTENER_REGISTER_SMCINVOKE = 0x06;
+    static constexpr Types::U32 QSEE_RESP_TYPE_LISTENER_ID = 0xEE02;
+
+    static constexpr Types::U64 QSEE_SEND_DATA_MAX_BYTES = 0x40000ull;
+    static constexpr Types::U32 QSEE_SEND_DATA_COMMAND = 0x01;
+    static constexpr Types::U32 QSEE_SEND_DATA_WHITELIST_COMMAND = 0x06;
+    static constexpr Types::U32 QSEE_TA_LOG_LIMIT = 48u;
+
     static constexpr Types::U32 QSEE_RESULT_SUCCESS = 0;
     static constexpr Types::U32 QSEE_RESULT_FAILURE = 0xFFFFFFFF;
     static constexpr Types::U32 QSEE_RESP_TYPE_APP_ID = 0xEE01;
@@ -163,6 +176,7 @@ namespace Scm
     static constexpr Types::U32 QSEE_GATEKEEPER_APP_ID = 101;
     static constexpr Types::U32 QSEE_KEYMASTER64_APP_ID = 102;
     static constexpr Types::U32 QSEE_SKEYMASTER_APP_ID = 103;
+    static constexpr Types::U32 QSEE_SAMSUNG_FIRST_APP_ID = 104;
 
     static constexpr Types::I32 RET_SUCCESS = 0;
     static constexpr Types::I32 RET_ERROR = -1;

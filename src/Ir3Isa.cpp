@@ -344,12 +344,15 @@ static float HalfBitsToFloat(U32 bits)
     return result;
 }
 
+namespace
+{
 struct Writer
 {
     char* out;
     U32 capacity;
     U32 length;
 };
+}
 
 static void Put(Writer& writer, const char* text)
 {

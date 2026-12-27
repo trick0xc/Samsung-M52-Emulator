@@ -216,6 +216,7 @@ namespace Ufs
 
     static constexpr Types::U32 DEVICE_SPEC_VERSION_OFFSET = 0x10;
     static constexpr Types::U32 SPEC_VERSION_UFS_4_0 = 0x0400;
+    static constexpr Types::U32 SPEC_VERSION_UFS_2_1 = 0x0210;
     static constexpr Types::U32 GEOMETRY_RAW_CAPACITY_OFFSET = 0x04;
     static constexpr Types::U32 GEOMETRY_MIN_ADDR_BLOCK_SIZE_OFFSET = 0x12;
     static constexpr Types::U32 RAW_CAPACITY_UNIT_BYTES = 512;
@@ -229,6 +230,21 @@ namespace Ufs
     static constexpr Types::U32 GEOMETRY_WB_REDUCTION_TYPES_OFFSET = 0x55;
     static constexpr Types::U32 GEOMETRY_WB_BUFFER_TYPES_OFFSET = 0x56;
     static constexpr Types::U32 EXT_FEATURE_WRITE_BOOSTER = 0x100;
+    static constexpr Types::U32 EXT_FEATURE_FFU = 0x001;
+
+#if defined(DM2Q_SOC_YUPIK)
+    // A peça do M52, lida do sysfs do aparelho (device_descriptor e string_descriptors do 1d84000.ufshc): Samsung
+    // KM2V8001CM-B707 rev 0003, UFS 2.1, fabricante 0x01CE, 6 LUNs, ext_feature_sup 0x101 (FFU + WriteBooster).
+    static constexpr const char* INQUIRY_PRODUCT = "KM2V8001CM-B707 ";
+    static constexpr const char* INQUIRY_REVISION = "0003";
+    static constexpr Types::U32 DEVICE_SPEC_VERSION = SPEC_VERSION_UFS_2_1;
+    static constexpr Types::U32 DEVICE_EXT_FEATURES = EXT_FEATURE_WRITE_BOOSTER | EXT_FEATURE_FFU;
+#else
+    static constexpr const char* INQUIRY_PRODUCT = "KLUDG4UHDC-B0E1 ";
+    static constexpr const char* INQUIRY_REVISION = "0100";
+    static constexpr Types::U32 DEVICE_SPEC_VERSION = SPEC_VERSION_UFS_4_0;
+    static constexpr Types::U32 DEVICE_EXT_FEATURES = EXT_FEATURE_WRITE_BOOSTER;
+#endif
     static constexpr Types::U32 WB_BUFFER_TYPE_SHARED = 0x01;
     static constexpr Types::U32 WB_ALLOC_UNITS = 0x800;
     static constexpr Types::U32 WB_CAP_ADJ_FACTOR = 0x03;

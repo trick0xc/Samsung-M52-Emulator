@@ -180,6 +180,8 @@ struct CoreState
     std::atomic<Types::U32> hintGroup1;
     std::atomic<bool> irqAsserted;
     std::atomic<bool> fiqAsserted;
+    // An enabled interrupt waits for this core, whether or not its CPU interface lets it through.
+    std::atomic<bool> wakeRequest;
 };
 
 struct ItsDevice
@@ -439,6 +441,8 @@ static void RecomputeCore(Types::U32 coreIndex)
     const Types::U32 candidate0 = SelectCandidate(coreIndex, false, priority0);
     const Types::U32 candidate1 = SelectCandidate(coreIndex, true, priority1);
 
+    core.wakeRequest.store(candidate0 != Gic::SPURIOUS_ID || candidate1 != Gic::SPURIOUS_ID, std::memory_order_release);
+
     bool signal0 = candidate0 != Gic::SPURIOUS_ID && core.grpEnable0;
     bool signal1 = candidate1 != Gic::SPURIOUS_ID && core.grpEnable1;
 
@@ -629,7 +633,10 @@ static void ResetCoreState(Types::U32 coreIndex)
     core.iccCtlr = 0;
     core.iccCtlrEl3 = 0;
     core.sre = ICC_SRE_EL1_MASK;
-    core.sreEl2 = ICC_SRE_SRE;
+    // When the emulator stands in for the hypervisor (--samsung-rkp on the interpreter) the cores
+    // start at EL1, so nothing at EL2 sets ICC_SRE_EL2.Enable the way a hypervisor, or Linux's own
+    // el2_setup, does before it drops to EL1. Without it every EL1 access to ICC_SRE_EL1 traps.
+    core.sreEl2 = Exception::HostHypervisor() ? (ICC_SRE_SRE | ICC_SRE_ENABLE) : ICC_SRE_SRE;
     core.sreEl3 = ICC_SRE_EL3_VALUE;
     core.ichHcr = 0;
     core.ichVmcr = ICH_VMCR_VFIQEN;
@@ -657,6 +664,7 @@ static void ResetCoreState(Types::U32 coreIndex)
     core.hintGroup1.store(Gic::SPURIOUS_ID, std::memory_order_relaxed);
     core.irqAsserted.store(false, std::memory_order_relaxed);
     core.fiqAsserted.store(false, std::memory_order_relaxed);
+    core.wakeRequest.store(false, std::memory_order_relaxed);
 }
 
 static void ResetItsState()
@@ -1612,11 +1620,11 @@ static void SendSgiLocked(Types::U32 sourceCore, Types::U64 value, bool group1)
 Gic::Config Gic::DefaultConfig()
 {
     Gic::Config config;
-    config.distributorBase = Gic::SM8550_GICD_BASE;
-    config.redistributorBase = Gic::SM8550_GICR_BASE;
-    config.itsBase = Gic::SM8550_GITS_BASE;
+    config.distributorBase = Gic::GICD_BASE;
+    config.redistributorBase = Gic::GICR_BASE;
+    config.itsBase = Gic::GITS_BASE;
     config.coreCount = Types::NUM_CORES;
-    config.itsEnabled = true;
+    config.itsEnabled = Gic::ITS_PRESENT;
     config.registerMmio = true;
     config.installIrqSink = true;
 
@@ -1820,7 +1828,15 @@ Types::U32 Gic::Acknowledge(Types::U32 coreIndex, Gic::Group group)
 
     if (coreIndex >= coreCount) return Gic::SPURIOUS_ID;
 
-    return AcknowledgeLocked(coreIndex, group1);
+    const Types::U32 interruptId = AcknowledgeLocked(coreIndex, group1);
+    // Bring-up evidence: the first time each core takes each interrupt, once per pair.
+    static bool acknowledgedOnce[Gic::MAX_CORES][1024];
+    if (interruptId < 1024 && !acknowledgedOnce[coreIndex][interruptId])
+    {
+        acknowledgedOnce[coreIndex][interruptId] = true;
+        LOG_DEBUG(Log::Category::Cpu, "gic: core %u acknowledged INTID %u for the first time", coreIndex, interruptId);
+    }
+    return interruptId;
 }
 
 Types::U32 Gic::HighestPendingId(Types::U32 coreIndex, Gic::Group group)
@@ -1870,6 +1886,13 @@ bool Gic::IrqAsserted(Types::U32 coreIndex)
     if (coreIndex >= Gic::MAX_CORES) return false;
 
     return cores[coreIndex].irqAsserted.load(std::memory_order_acquire);
+}
+
+bool Gic::WakeRequested(Types::U32 coreIndex)
+{
+    if (coreIndex >= Gic::MAX_CORES) return false;
+
+    return cores[coreIndex].wakeRequest.load(std::memory_order_acquire);
 }
 
 bool Gic::FiqAsserted(Types::U32 coreIndex)

@@ -19,12 +19,15 @@ struct ClusterMap
     Types::U32 physicalBlock;
 };
 
+namespace
+{
 struct Extent
 {
     Types::U64 logical;
     Types::U32 physicalBlock;
     Types::U32 type;
 };
+}
 
 static Types::U16 Le16(const Types::U8* bytes)
 {

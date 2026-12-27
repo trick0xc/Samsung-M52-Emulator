@@ -50,7 +50,7 @@ static void FinishBand()
 
 static void HelperLoop()
 {
-    HostOs::ConfigureThread("gpu-band", HostOs::ThreadClass::UserInitiated);
+    HostOs::ConfigureThread("gpu-band", HostOs::ThreadClass::UserInteractive); // rajadas curtas, e um quadro inteiro espera a mais lenta
 
     std::unique_lock<std::mutex> lock(poolMutex);
     Types::U64 seen = generation;

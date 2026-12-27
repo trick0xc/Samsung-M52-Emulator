@@ -1,4 +1,5 @@
 #include "Pac.hpp"
+#include "SysReg.hpp"
 
 static constexpr bool TBI_FOR_DATA = true;
 static constexpr bool TBI_FOR_INSTRUCTION = true;
@@ -220,8 +221,28 @@ Types::U64 Pac::Strip(Types::U64 pointer, bool isData)
     return pointer & ~mask;
 }
 
+// SCTLR_EL1.{EnIA, EnIB, EnDA, EnDB}: with its bit clear a key signs and authenticates nothing and the pointer passes through.
+// The Cortex-A55/A78 kernel of the M52 never sets them; one booted when this profile still announced pointer
+// authentication (older snapshots) does, and keeps working.
+static bool KeyEnabled(const CpuState::Core& core, Pac::Key key)
+{
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr Types::U32 ENABLE_BITS[4] = {31, 30, 27, 13};
+
+    if (key == Pac::Key::Ga || core.currentEl > 1) return true;
+
+    const Types::U64 sctlr = SysReg::ReadStored(core.coreIndex, SysReg::PackEncoding(3, 0, 1, 0, 0));
+
+    return ((sctlr >> ENABLE_BITS[static_cast<Types::U32>(key)]) & 1u) != 0;
+#else
+    return true;
+#endif
+}
+
 Types::U64 Pac::Sign(const CpuState::Core& core, Types::U64 pointer, Types::U64 modifier, Pac::Key key)
 {
+    if (!KeyEnabled(core, key)) return pointer;
+
     const bool isData = IsDataKey(key);
     const Types::U64 mask = FieldMaskFor(isData);
     const Types::U64 stripped = Pac::Strip(pointer, isData);
@@ -231,6 +252,12 @@ Types::U64 Pac::Sign(const CpuState::Core& core, Types::U64 pointer, Types::U64 
 
 Types::U64 Pac::Authenticate(const CpuState::Core& core, Types::U64 pointer, Types::U64 modifier, Pac::Key key, bool& valid)
 {
+    if (!KeyEnabled(core, key))
+    {
+        valid = true;
+        return pointer;
+    }
+
     const bool isData = IsDataKey(key);
     const Types::U64 mask = FieldMaskFor(isData);
     const Types::U64 stripped = Pac::Strip(pointer, isData);

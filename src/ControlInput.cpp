@@ -9,6 +9,7 @@
 #include "RamDump.hpp"
 #include "ResetGate.hpp"
 #include "Scanout.hpp"
+#include "Snapshot.hpp"
 #include "Spmi.hpp"
 #include "Ssc.hpp"
 #include "Touchscreen.hpp"
@@ -313,8 +314,9 @@ static std::string Execute(const char* line, std::string& output)
 
     if (const char* path = Argument(line, SNAPSHOT_COMMAND))
     {
-        if (!Hvf::RequestSnapshot(path)) return "snapshot needs the hvf backend and a shorter path";
-        return "";
+        if (Hvf::RequestSnapshot(path)) return "";
+        if (Snapshot::RequestSave(path)) return "";
+        return "snapshot path is empty or too long";
     }
 
     if (const char* prefix = Argument(line, LAYER_DUMP_COMMAND))

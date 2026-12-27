@@ -78,7 +78,7 @@ bool GpuTexture::DecodeDescriptor(const Types::U32* words, GpuTexture::Descripto
                                                        : 0ull;
     descriptor.desc.flagPitch = descriptor.desc.ubwc ? ((words[10] & 0x7Fu) << 6) : 0u;
     descriptor.flagArrayPitch = descriptor.desc.ubwc ? static_cast<Types::U64>(words[9] & 0x1FFFFu) << GpuTexture::FLAG_ARRAY_PITCH_SHIFT : 0u;
-    descriptor.desc.bank = Surface::A740_BANK_CONFIG;
+    descriptor.desc.bank = Surface::GuestBankConfig();
 
     if (descriptor.desc.format == Surface::FMT6_R8_G8B8_2PLANE_420_UNORM)
     {

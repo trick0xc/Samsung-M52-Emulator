@@ -362,7 +362,7 @@ Types::Status Hvf::Initialise(Types::U32 coreCount)
             return Types::Status::Fault;
     }
     hv_gic_config_t gic = hv_gic_config_create();
-    ok = Check(hv_gic_config_set_distributor_base(gic, Gic::SM8550_GICD_BASE), "configure GICD");
+    ok = Check(hv_gic_config_set_distributor_base(gic, Gic::GICD_BASE), "configure GICD");
     if (ok) ok = Check(hv_gic_config_set_redistributor_base(gic, REDISTRIBUTOR_BASE), "configure GICR");
     if (ok) ok = Check(hv_gic_create(gic), "create GIC");
     os_release(gic);

@@ -134,12 +134,19 @@ static bool SetFreePointer(CpuState::Core& core)
 
 static bool InitializeNamespace(CpuState::Core& core)
 {
-    Kdp::NamespaceLayout layout;
-    if (!gInitialized || !ReadDescriptor(core, core.x[2], &layout, sizeof(layout))) return false;
+    Kdp::NamespaceLayout layout = {};
+    if (!gInitialized || !ReadDescriptor(core, core.x[2], &layout, Kdp::NAMESPACE_LAYOUT_FIELDS * 4)) return false;
     if (layout.objectSize < 32 || layout.objectSize > 4096 || layout.slotSize < layout.objectSize || layout.slotSize > 4096 ||
         layout.backPointerOffset > layout.objectSize - 8 || layout.superblockOffset > layout.objectSize - 8 ||
-        layout.flagsOffset > layout.objectSize - 4 || layout.userNamespaceOffset > layout.objectSize - 8 ||
-        layout.dataOffset > layout.objectSize - 8) return false;
+        layout.flagsOffset > layout.objectSize - 4 ||
+        (Kdp::NAMESPACE_HAS_USER_NAMESPACE && layout.userNamespaceOffset > layout.objectSize - 8) ||
+        layout.dataOffset > layout.objectSize - 8)
+    {
+        LOG_DEBUG(Log::Category::Smc, "kdp: mount layout refused, slot=%u object=%u back=%u sb=%u flags=%u data=%u userns=%u",
+                  layout.slotSize, layout.objectSize, layout.backPointerOffset, layout.superblockOffset, layout.flagsOffset,
+                  layout.dataOffset, layout.userNamespaceOffset);
+        return false;
+    }
     gNamespaceLayout = layout;
     LOG_INFO(Log::Category::Smc, "kdp: registered mount layout, object=%u slot=%u bytes", layout.objectSize, layout.slotSize);
     return true;
@@ -159,7 +166,12 @@ static bool UpdateNamespace(CpuState::Core& core)
         offset = gNamespaceLayout.flagsOffset;
         width = Types::AccessSize::Word;
     }
-    else if (core.x[1] == 0x20) offset = gNamespaceLayout.userNamespaceOffset;
+    else if (core.x[1] == 0x20)
+    {
+        // A kernel whose mount layout has no user namespace field has nowhere to put one.
+        if (!Kdp::NAMESPACE_HAS_USER_NAMESPACE) return false;
+        offset = gNamespaceLayout.userNamespaceOffset;
+    }
     else if (core.x[1] == 0x12)
     {
         Types::U8 data[4096];
@@ -277,9 +289,22 @@ static bool ClearSecurityPointer(CpuState::Core& core)
     return Types::IsOk(status);
 }
 
+static bool ServiceCommand(CpuState::Core& core);
+
 bool Kdp::Service(CpuState::Core& core)
 {
     if (core.x[0] != FUNCTION_ID || !Rkp::PoolSize()) return false;
+    const Types::U64 command = core.x[1], second = core.x[2], third = core.x[3];
+    const bool claimed = ServiceCommand(core);
+    LOG_DEBUG(Log::Category::Smc, "kdp: command 0x%llx x2=0x%llx x3=0x%llx -> %s 0x%llx", static_cast<unsigned long long>(command),
+              static_cast<unsigned long long>(second), static_cast<unsigned long long>(third), claimed ? "x0" : "unclaimed",
+              static_cast<unsigned long long>(core.x[0]));
+    return claimed;
+}
+
+static bool ServiceCommand(CpuState::Core& core)
+{
+    if (core.x[0] != Kdp::FUNCTION_ID) return false;
     if (core.x[1] == 7)
     {
         core.x[0] = ClearSecurityPointer(core) ? 0 : static_cast<Types::U64>(-22LL);
@@ -333,13 +358,13 @@ bool Kdp::Service(CpuState::Core& core)
         return true;
     }
     if (core.x[1] != 0) return false;
-    if (gInitialized || (core.x[2] & 7) || core.x[2] > ~Types::U64(0) - sizeof(Layout))
+    if (gInitialized || (core.x[2] & 7) || core.x[2] > ~Types::U64(0) - sizeof(Kdp::Layout))
     {
         core.x[0] = static_cast<Types::U64>(-22LL);
         return true;
     }
-    Types::U8 bytes[sizeof(Layout)];
-    for (Types::U32 offset = 0; offset < sizeof(Layout); offset += 8)
+    Types::U8 bytes[sizeof(Kdp::Layout)];
+    for (Types::U32 offset = 0; offset < sizeof(Kdp::Layout); offset += 8)
     {
         Mmu::TranslationResult result = {};
         Mmu::FaultInfo fault = {};
@@ -350,7 +375,7 @@ bool Kdp::Service(CpuState::Core& core)
             return true;
         }
     }
-    Layout layout;
+    Kdp::Layout layout;
     std::memcpy(&layout, bytes, sizeof(layout));
     if (layout.credentialBytes < 64 || layout.credentialBytes > 4096 || layout.securityBytes < 8 || layout.securityBytes > 4096 ||
         ((layout.credentialBytes | layout.securityBytes) & 3) ||

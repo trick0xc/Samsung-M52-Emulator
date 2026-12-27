@@ -21,6 +21,13 @@ namespace UfsLayout
     static constexpr Types::U32 BOOT_LUN = 1;
     static constexpr Types::U32 NAME_BYTES = 72;
 
+    // Marca opcional de LUN numa entrada do GPT único do disco: bit 59 dos atributos = marcada, bits 56..58 = LUN.
+    // O builder do M52 (tools/m52/build-disk.py) a escreve porque duas LUNs do M52 começam pelo mesmo nome (xbl). Sem
+    // marca vale a regra por nome (LUN_STARTS), como no disco do S23. A marca é apagada nas entradas que o kernel vê.
+    static constexpr Types::U64 LUN_TAG_VALID = 1ull << 59;
+    static constexpr Types::U32 LUN_TAG_SHIFT = 56;
+    static constexpr Types::U64 LUN_TAG_MASK = 0x7ull;
+
     struct LunStart
     {
         const char* firstPartition;

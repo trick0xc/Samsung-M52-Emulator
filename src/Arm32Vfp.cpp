@@ -3,6 +3,8 @@
 #include <bit>
 #include <cfenv>
 #include <cmath>
+#include <limits>
+#include <algorithm>
 
 #pragma STDC FENV_ACCESS ON
 
@@ -49,6 +51,42 @@ static void WriteFloat(Arm32::State& state, Types::U32 index, bool wide, double 
         }
         SetSingle(state, index, std::isnan(rounded) && (state.fpscr & (1U << 25)) ? 0x7FC00000 : std::bit_cast<Types::U32>(rounded));
     }
+}
+
+// x86 gives an invalid operation the negative default NaN; the Arm one is positive. A NaN operand is propagated instead.
+static double InvalidResult(double value, bool operandNan)
+{
+    return std::isnan(value) && !operandNan ? std::numeric_limits<double>::quiet_NaN() : value;
+}
+
+static double HalfToValue(Types::U32 half)
+{
+    const Types::U32 exponent = (half >> 10) & 31, fraction = half & 1023;
+    const double sign = half & 0x8000 ? -1.0 : 1.0;
+    if (exponent == 31)
+    {
+        if (!fraction) return sign * std::numeric_limits<double>::infinity();
+        return std::bit_cast<double>((Types::U64(half & 0x8000) << 48) | 0x7FF8000000000000ULL | (Types::U64(fraction) << 42));
+    }
+    return sign * (exponent ? std::ldexp(1024.0 + fraction, static_cast<int>(exponent) - 25) : std::ldexp(static_cast<double>(fraction), -24));
+}
+
+// Rounds in the current host mode.
+static Types::U32 ValueToHalf(double value)
+{
+    const Types::U64 raw = std::bit_cast<Types::U64>(value);
+    const Types::U32 sign = static_cast<Types::U32>(raw >> 48) & 0x8000;
+    if (std::isnan(value)) return sign | 0x7E00 | (static_cast<Types::U32>(raw >> 42) & 0x3FF);
+    if (std::isinf(value)) return sign | 0x7C00;
+    if (value == 0) return sign;
+    const int exponent = std::max(std::ilogb(value), -14);
+    const double scaled = std::nearbyint(std::ldexp(value, 10 - exponent));
+    const Types::U32 magnitude = static_cast<Types::U32>(std::fabs(scaled));
+    const Types::U32 half = (static_cast<Types::U32>(exponent + 14) << 10) + magnitude;
+    if (half < 0x7C00) return sign | half;
+    const int mode = std::fegetround();
+    const bool towardZero = mode == FE_TOWARDZERO || (mode == FE_UPWARD && sign) || (mode == FE_DOWNWARD && !sign);
+    return sign | (towardZero ? 0x7BFF : 0x7C00);
 }
 
 bool Arm32Internal::ExecuteVfp(Arm32Internal::Context& context, Types::U32 instruction)
@@ -114,7 +152,7 @@ bool Arm32Internal::ExecuteVfp(Arm32Internal::Context& context, Types::U32 instr
     const bool unary = op == 0x0EB00040;
     const bool explicitRound = (instruction >> 28) == 15 && unary && rn >= 8;
     if (!arithmetic && !unary && !multiplyAccumulate && !negateMultiply && !fused) return false;
-    if (unary && !explicitRound && rn != 0 && rn != 1 && rn != 4 && rn != 5 && rn != 7 && rn != 8 && rn != 12 && rn != 13) return false;
+    if (unary && !explicitRound && rn == 9) return false;
     std::fenv_t environment;
     std::fegetenv(&environment);
     const int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
@@ -127,15 +165,18 @@ bool Arm32Internal::ExecuteVfp(Arm32Internal::Context& context, Types::U32 instr
         double accumulator = ReadFloat(state, vd, wide);
         if (op & 0x40) left = -left;
         if (op & 0x100000) accumulator = -accumulator;
-        const double value = wide ? std::fma(left, right, accumulator) :
+        const bool operandNan = std::isnan(left) || std::isnan(right) || std::isnan(accumulator);
+        const bool invalid = (std::isinf(left) && right == 0.0) || (left == 0.0 && std::isinf(right));
+        const double value = invalid ? std::numeric_limits<double>::quiet_NaN() :
+                             operandNan ? (std::isnan(accumulator) ? accumulator : std::isnan(left) ? left : right) + 0.0 : wide ? std::fma(left, right, accumulator) :
                              std::fma(static_cast<float>(left), static_cast<float>(right), static_cast<float>(accumulator));
-        WriteFloat(state, vd, wide, value);
+        WriteFloat(state, vd, wide, InvalidResult(value, operandNan));
     }
     else if (multiplyAccumulate || negateMultiply)
     {
         const double left = ReadFloat(state, vn, wide), right = ReadFloat(state, vm, wide);
         volatile double roundedProduct = wide ? left * right : static_cast<double>(static_cast<float>(left * right));
-        double product = roundedProduct;
+        double product = InvalidResult(roundedProduct, std::isnan(left) || std::isnan(right));
         if ((state.fpscr & (1U << 24)) && (wide ? std::fpclassify(product) : std::fpclassify(static_cast<float>(product))) == FP_SUBNORMAL)
         {
             state.fpscr |= 8;
@@ -147,7 +188,9 @@ bool Arm32Internal::ExecuteVfp(Arm32Internal::Context& context, Types::U32 instr
             double accumulator = ReadFloat(state, vd, wide);
             if (op & 0x00100000) accumulator = -accumulator;
             if (op & 0x40) product = -product;
-            WriteFloat(state, vd, wide, accumulator + product);
+            const bool operandNan = std::isnan(accumulator) || std::isnan(product);
+            const double value = operandNan ? (std::isnan(accumulator) ? accumulator : product) + 0.0 : accumulator + product;
+            WriteFloat(state, vd, wide, InvalidResult(value, operandNan));
         }
     }
     else if (arithmetic)
@@ -155,7 +198,7 @@ bool Arm32Internal::ExecuteVfp(Arm32Internal::Context& context, Types::U32 instr
         const double left = ReadFloat(state, vn, wide), right = ReadFloat(state, vm, wide);
         const double value = op == 0x0E300000 ? left + right : op == 0x0E300040 ? left - right :
                              op == 0x0E200000 ? left * right : left / right;
-        WriteFloat(state, vd, wide, value);
+        WriteFloat(state, vd, wide, InvalidResult(value, std::isnan(left) || std::isnan(right)));
     }
     else if (rn == 8 && !explicitRound)
     {
@@ -188,6 +231,49 @@ bool Arm32Internal::ExecuteVfp(Arm32Internal::Context& context, Types::U32 instr
         }
         if (!explicitRound || rn >= 12) SetSingle(state, rd * 2 + ((instruction >> 22) & 1), bits);
     }
+    else if (rn == 2)
+    {
+        const Types::U32 source = SingleBits(state, rm * 2 + ((instruction >> 5) & 1));
+        WriteFloat(state, vd, wide, HalfToValue((instruction & 128 ? source >> 16 : source) & 0xFFFF));
+    }
+    else if (rn == 3)
+    {
+        const Types::U32 target = rd * 2 + ((instruction >> 22) & 1), half = ValueToHalf(ReadFloat(state, vm, wide));
+        const Types::U32 old = SingleBits(state, target);
+        SetSingle(state, target, instruction & 128 ? (old & 0xFFFF) | (half << 16) : (old & 0xFFFF0000) | half);
+    }
+    else if (rn == 6 || (rn == 7 && !(instruction & 128)))
+    {
+        const double value = ReadFloat(state, vm, wide);
+        if (rn == 6 && (instruction & 128)) std::fesetround(FE_TOWARDZERO);
+        WriteFloat(state, vd, wide, std::nearbyint(value));
+    }
+    else if (rn == 10 || rn == 11 || rn == 14 || rn == 15)
+    {
+        // Fixed point: the integer sits in the destination register, with "size - imm" fraction bits.
+        const Types::U32 size = instruction & 128 ? 32 : 16;
+        const int fraction = static_cast<int>(size) - static_cast<int>((rm << 1) | ((instruction >> 5) & 1));
+        const bool isUnsigned = rn & 1;
+        if (fraction < 0) { std::fesetenv(&environment); return false; }
+        if (rn < 14)
+        {
+            const Types::U32 raw = wide ? static_cast<Types::U32>(state.d[vd]) : SingleBits(state, vd);
+            const double value = size == 16 ? (isUnsigned ? static_cast<double>(raw & 0xFFFF) : static_cast<double>(static_cast<Types::I16>(raw))) :
+                                              (isUnsigned ? static_cast<double>(raw) : static_cast<double>(static_cast<Types::I32>(raw)));
+            std::fesetround(FE_TONEAREST);
+            WriteFloat(state, vd, wide, std::ldexp(value, -fraction));
+        }
+        else
+        {
+            const double source = ReadFloat(state, vd, wide), value = std::trunc(std::ldexp(source, fraction));
+            const double minimum = isUnsigned ? 0.0 : -std::ldexp(1.0, static_cast<int>(size) - 1);
+            const double maximum = std::ldexp(1.0, static_cast<int>(size) - (isUnsigned ? 0 : 1)) - 1.0;
+            const Types::I64 integer = std::isnan(value) ? 0 : static_cast<Types::I64>(std::clamp(value, minimum, maximum));
+            if (std::isnan(value) || value < minimum || value > maximum) state.fpscr |= 1;
+            if (wide) state.d[vd] = isUnsigned ? static_cast<Types::U32>(integer) : static_cast<Types::U64>(integer);
+            else SetSingle(state, vd, static_cast<Types::U32>(integer));
+        }
+    }
     else if (rn == 7)
     {
         const Types::U32 target = wide ? rd * 2 + ((instruction >> 22) & 1) : rd | ((instruction >> 18) & 16);
@@ -206,7 +292,7 @@ bool Arm32Internal::ExecuteVfp(Arm32Internal::Context& context, Types::U32 instr
         const double source = ReadFloat(state, vm, wide);
         const double value = rn == 0 ? (instruction & 128 ? std::fabs(source) : source) :
                              instruction & 128 ? std::sqrt(source) : -source;
-        WriteFloat(state, vd, wide, value);
+        WriteFloat(state, vd, wide, InvalidResult(value, std::isnan(source)));
     }
     const int exceptions = std::fetestexcept(FE_ALL_EXCEPT);
     if (exceptions & FE_INVALID) state.fpscr |= 1;

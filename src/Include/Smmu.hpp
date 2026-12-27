@@ -11,7 +11,15 @@ namespace Smmu
 
     static constexpr Types::U32 NUMPAGENDXB = 6u;
     static constexpr Types::U32 NUMPAGE = 1u << (NUMPAGENDXB + 1u);
-    static constexpr Types::U32 CONTEXT_BANK_COUNT = 96u;
+#if defined(DM2Q_SOC_YUPIK)
+    // O apps_smmu da dtb do M52 lista 80 interrupções de contexto, e o arm-smmu do kernel do M52 aborta a probe com
+    // -ENODEV se o hardware tiver mais context banks que interrupções ("found %d context interrupt(s) but have %d
+    // context banks"). No aparelho a probe passa; 80 é o número que a dtb declara.
+    static constexpr Types::U32 DT_CONTEXT_INTERRUPTS = 80u;
+#else
+    static constexpr Types::U32 DT_CONTEXT_INTERRUPTS = 96u;
+#endif
+    static constexpr Types::U32 CONTEXT_BANK_COUNT = DT_CONTEXT_INTERRUPTS;
     static constexpr Types::U32 STAGE2_CONTEXT_BANK_COUNT = 0u;
     static constexpr Types::U32 STREAM_MAP_GROUPS = 128u;
     static constexpr Types::U32 STREAM_ID_BITS = 15u;

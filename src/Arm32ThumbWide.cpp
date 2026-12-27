@@ -54,6 +54,7 @@ static bool WideData(Arm32Internal::Context& context, Types::U32 op, Types::U32 
 
 bool Arm32Internal::ExecuteThumbWide(Arm32Internal::Context& context, Types::U32 instruction)
 {
+    if (ExecuteDspThumb(context, instruction)) return true;
     if ((instruction & 0xFF100000) == 0xF9000000) return ExecuteNeon(context, instruction);
     auto& state = context.state;
     const Types::U32 first = instruction >> 16;
@@ -244,6 +245,8 @@ bool Arm32Internal::ExecuteThumbWide(Arm32Internal::Context& context, Types::U32
             if (rm != 15) return false;
             std::atomic_thread_fence(std::memory_order_release);
             Store(context, address, bytes, state.r[rt]);
+            // STL is also ordered before every later LDA, which only a full barrier behind the store gives.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
         }
         else
         {
@@ -380,6 +383,16 @@ bool Arm32Internal::ExecuteThumbWide(Arm32Internal::Context& context, Types::U32
     {
         const Types::U32 op = (first >> 4) & 7;
         const Types::U32 value = std::rotr(state.r[rm], static_cast<int>(((second >> 4) & 3) * 8));
+        if (op == 2 || op == 3)
+        {
+            if (rd == 15 || rm == 15) return false;
+            const bool unsignedLanes = op == 3;
+            const Types::U32 low = unsignedLanes ? value & 255 : static_cast<Types::I32>(static_cast<Types::I8>(value));
+            const Types::U32 high = unsignedLanes ? (value >> 16) & 255 : static_cast<Types::I32>(static_cast<Types::I8>(value >> 16));
+            const Types::U32 base = rn == 15 ? 0 : state.r[rn];
+            state.r[rd] = ((base + low) & 0xFFFF) | ((((base >> 16) + high) & 0xFFFF) << 16);
+            return true;
+        }
         Types::U32 extended = 0;
         if (op == 0) extended = static_cast<Types::I32>(static_cast<Types::I16>(value));
         else if (op == 1) extended = value & 0xFFFF;

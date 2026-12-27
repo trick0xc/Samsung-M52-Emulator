@@ -15,6 +15,13 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(DM2Q_SOC_YUPIK)
+// qcom,sde-highest-bank-bit do M52: LPDDR4X = 1 e LPDDR5 = 2, os mesmos 14 e 15 que o driver da GPU usa.
+static constexpr Types::U32 FETCH_BANK_BIT_BASE = 13u;
+#else
+static constexpr Types::U32 FETCH_BANK_BIT_BASE = 14u;
+#endif
+
 static constexpr Types::U32 COMPONENT_GREEN = 0u;
 static constexpr Types::U32 COMPONENT_BLUE = 1u;
 static constexpr Types::U32 COMPONENT_RED = 2u;
@@ -646,7 +653,7 @@ static Surface::Desc UbwcDesc(const Mdss::Layer& layer)
     desc.ubwc = true;
     desc.samples = 1;
     desc.bank = Surface::A740_BANK_CONFIG;
-    desc.bank.highestBankBit = 14u + ((layer.fetchConfig >> 18) & 3u);
+    desc.bank.highestBankBit = FETCH_BANK_BIT_BASE + ((layer.fetchConfig >> 18) & 3u);
 
     return desc;
 }
@@ -669,7 +676,7 @@ static Surface::Desc YuvDesc(const Mdss::Layer& layer, bool chroma)
     desc.samples = 1;
     desc.swap = Surface::SWAP_WZYX;
     desc.bank = Surface::A740_BANK_CONFIG;
-    desc.bank.highestBankBit = 14u + ((layer.fetchConfig >> 18) & 3u);
+    desc.bank.highestBankBit = FETCH_BANK_BIT_BASE + ((layer.fetchConfig >> 18) & 3u);
 
     return desc;
 }

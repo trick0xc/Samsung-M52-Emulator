@@ -32,6 +32,9 @@ using Rect = GpuState::Rect;
 using Vertex = GpuState::Vertex;
 using Triangle = GpuState::Triangle;
 using Prefetch = GpuState::Prefetch;
+
+// All ones in the 9-bit CONSTSLOTID field: no constant.
+static constexpr Types::U32 CONST_SLOT_NONE = 0x1FFu;
 using Setup = GpuState::Setup;
 
 static constexpr Types::U32 NO_LOCATION = 0xFFFFFFFFu;
@@ -163,6 +166,12 @@ static Types::U64 HashWords(const Types::U32* words, Types::U32 count, bool merg
     return hash ^ count;
 }
 
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U32 SHADER_GENERATION = Ir3Isa::GEN_A6XX;
+#else
+static constexpr Types::U32 SHADER_GENERATION = Ir3Isa::GEN_A7XX;
+#endif
+
 static const Ir3::Program* LoadProgram(const GpuMemory::Space& space, Types::U64 base, Types::U32 offset, Types::U32 size, bool merged,
                                        Types::U64& key)
 {
@@ -189,7 +198,20 @@ static const Ir3::Program* LoadProgram(const GpuMemory::Space& space, Types::U64
 
     std::unique_ptr<Ir3::Program> program(new Ir3::Program());
 
-    if (!Ir3::Load(words.data(), dwords, Ir3Isa::GEN_A7XX, merged, *program)) return nullptr;
+    if (!Ir3::Load(words.data(), dwords, SHADER_GENERATION, merged, *program)) return nullptr;
+
+    static const bool trace = std::getenv("DM2Q_GPU_TRACE") != nullptr;
+
+    for (Types::U32 pc = 0; trace && pc < program->decoded.size(); ++pc)
+    {
+        char text[160];
+
+        if (Ir3Isa::Disassemble(program->decoded[pc], text, sizeof(text)) != 0u)
+        {
+            LOG_INFO(Log::Category::Device, "ir3 %016llx %3u: %08x%08x %s", static_cast<unsigned long long>(key), pc, words[pc * 2u + 1u],
+                     words[pc * 2u], text);
+        }
+    }
 
     const Ir3::Program* loaded = program.get();
     programs.emplace(key, std::move(program));
@@ -362,6 +384,14 @@ static bool DecodeSetup(const GpuExec::Context& context, const GpuExec::Draw& dr
     const Types::U32 prefetch = regs[GpuRegs::SP_PS_INITIAL_TEX_LOAD_CNTL];
 
     setup.prefetchCount = std::min(prefetch & 7u, GpuDraw::MAX_PREFETCHES);
+    setup.constColorSlot = CONST_SLOT_NONE;
+    setup.modulateSlot = CONST_SLOT_NONE;
+#if defined(DM2Q_SOC_YUPIK)
+    // The A642L driver leaves these two out of the shader: a colour that is just a constant (WRITE_COLOR_TO_OUTPUT) and
+    // texel * constant. The fragment program is then a bare "end" and CONSTSLOTID names the vec4.
+    setup.modulateSlot = (prefetch >> 6) & CONST_SLOT_NONE;
+    if ((prefetch & 0x20u) != 0u) setup.constColorSlot = setup.modulateSlot;
+#endif
 
     for (Types::U32 index = 0; index < setup.prefetchCount; ++index)
     {
@@ -369,13 +399,25 @@ static bool DecodeSetup(const GpuExec::Context& context, const GpuExec::Draw& dr
         Prefetch& entry = setup.prefetches[index];
 
         entry.source = command & 0x7Fu;
+#if defined(DM2Q_SOC_YUPIK)
+        entry.sampler = (command >> 7) & 0xFu;
+        entry.texture = (command >> 11) & 0x1Fu;
+        entry.destination = (command >> 16) & 0x3Fu;
+        entry.mask = (command >> 22) & 0xFu;
+        entry.half = ((command >> 26) & 1u) != 0u;
+        entry.modulated = ((command >> 27) & 1u) != 0u;
+        entry.bindless = ((command >> 28) & 1u) != 0u;
+        entry.command = command >> 29;
+#else
         entry.sampler = (command >> 7) & 7u;
         entry.texture = (command >> 10) & 7u;
         entry.destination = (command >> 13) & 0x3Fu;
         entry.mask = (command >> 19) & 0xFu;
         entry.half = ((command >> 23) & 1u) != 0u;
+        entry.modulated = false;
         entry.bindless = ((command >> 25) & 1u) != 0u;
         entry.command = (command >> 26) & 0xFu;
+#endif
         entry.textureIndex = regs[GpuRegs::SP_PS_INITIAL_TEX_INDEX_CMD + index] >> 16;
         entry.samplerIndex = regs[GpuRegs::SP_PS_INITIAL_TEX_INDEX_CMD + index] & 0xFFFFu;
     }
@@ -434,6 +476,8 @@ static bool DecodeSetup(const GpuExec::Context& context, const GpuExec::Draw& dr
     return true;
 }
 
+namespace
+{
 enum class Numeric : Types::U8
 {
     Unorm,
@@ -443,6 +487,7 @@ enum class Numeric : Types::U8
     Float,
     Fixed
 };
+}
 
 struct VertexFormat
 {
@@ -632,6 +677,17 @@ static Types::U32 FormatBytes(Types::U32 format)
     return entry->packed ? 4u : entry->components * entry->bits / 8u;
 }
 
+static float LevelOfDetail(const float u[3], const float v[3], float width, float height)
+{
+    const float dudx = (u[1] - u[0]) * width;
+    const float dvdx = (v[1] - v[0]) * height;
+    const float dudy = (u[2] - u[0]) * width;
+    const float dvdy = (v[2] - v[0]) * height;
+    const float rho = std::max(std::sqrt(dudx * dudx + dvdx * dvdx), std::sqrt(dudy * dudy + dvdy * dvdy));
+
+    return rho > 0.0f ? std::log2(rho) : -128.0f;
+}
+
 static bool QuadDerivatives(const Ir3::SampleRequest& request, Types::U32 lane, float width, float height, bool half, float& lod)
 {
     const Types::U32 quad = lane & ~3u;
@@ -651,13 +707,7 @@ static bool QuadDerivatives(const Ir3::SampleRequest& request, Types::U32 lane, 
         v[index] = half ? Ir3::HalfToFloat(request.src1[1][at]) : AsFloat(request.src1[1][at]);
     }
 
-    const float dudx = (u[1] - u[0]) * width;
-    const float dvdx = (v[1] - v[0]) * height;
-    const float dudy = (u[2] - u[0]) * width;
-    const float dvdy = (v[2] - v[0]) * height;
-    const float rho = std::max(std::sqrt(dudx * dudx + dvdx * dvdx), std::sqrt(dudy * dudy + dvdy * dvdy));
-
-    lod = rho > 0.0f ? std::log2(rho) : -128.0f;
+    lod = LevelOfDetail(u, v, width, height);
 
     return true;
 }
@@ -2548,6 +2598,17 @@ static void DebugPixel(const GpuExec::Draw& draw, const Setup& setup, const Cove
 static bool WriteQuads(const GpuExec::Draw& draw, const Setup& setup, RasterState& raster, const Coverage* quads, Types::U32 count,
                        const Ir3::Result* result);
 
+static bool ConstColor(const Ir3::Environment& environment, Types::U32 slot, Types::U32 component, float& value)
+{
+    const Types::U32 index = slot * 4u + component;
+
+    if (slot == CONST_SLOT_NONE || environment.consts == nullptr || index >= environment.constCount) return false;
+
+    value = AsFloat(environment.consts[index]);
+
+    return true;
+}
+
 static bool ShadeQuads(const GpuExec::Draw& draw, const Setup& setup, RasterState& raster, const Triangle& triangle, const Coverage* quads,
                        Types::U32 count)
 {
@@ -2614,10 +2675,23 @@ static bool ShadeQuads(const GpuExec::Draw& draw, const Setup& setup, RasterStat
 
                 const Types::U32* sPlane = planes + prefetch.source * Ir3::VARYING_WORDS;
                 const Types::U32* tPlane = planes + (prefetch.source + 1u) * Ir3::VARYING_WORDS;
-                const float s = AsFloat(sPlane[0]) + static_cast<float>(perspectiveI) * AsFloat(sPlane[1]) +
-                                static_cast<float>(perspectiveJ) * AsFloat(sPlane[2]);
-                const float t = AsFloat(tPlane[0]) + static_cast<float>(perspectiveI) * AsFloat(tPlane[1]) +
-                                static_cast<float>(perspectiveJ) * AsFloat(tPlane[2]);
+                float u[4];
+                float v[4];
+
+                // The whole quad, helper pixels included: their differences give the mip level.
+                for (Types::U32 at = 0; at < 4u; ++at)
+                {
+                    const double* l = quads[quad].lambda[at];
+                    const double w = l[0] * inverse[0] + l[1] * inverse[1] + l[2] * inverse[2];
+                    const float i = static_cast<float>(w != 0.0 ? l[1] * inverse[1] / w : l[1]);
+                    const float j = static_cast<float>(w != 0.0 ? l[2] * inverse[2] / w : l[2]);
+
+                    u[at] = AsFloat(sPlane[0]) + i * AsFloat(sPlane[1]) + j * AsFloat(sPlane[2]);
+                    v[at] = AsFloat(tPlane[0]) + i * AsFloat(tPlane[1]) + j * AsFloat(tPlane[2]);
+                }
+
+                const float s = u[pixel];
+                const float t = v[pixel];
                 Types::U64 textureIova = scope.textures + static_cast<Types::U64>(prefetch.texture) * TEXTURE_DESCRIPTOR_BYTES;
                 Types::U64 samplerIova = scope.samplers + static_cast<Types::U64>(prefetch.sampler) * SAMPLER_DESCRIPTOR_BYTES;
 
@@ -2629,12 +2703,18 @@ static bool ShadeQuads(const GpuExec::Draw& draw, const Setup& setup, RasterStat
 
                 GpuTexture::Bound* bound = BindTexture(scope, textureIova, samplerIova);
                 float rgba[4];
+                float factor = 1.0f;
 
-                if (bound == nullptr || !GpuTexture::Sample(*bound, s, t, 0.0f, rgba)) return Fail(GpuDraw::Failure::Texture, draw, prefetch.texture);
+                const float lod = bound == nullptr ? 0.0f
+                    : LevelOfDetail(u, v, static_cast<float>(bound->descriptor.desc.width), static_cast<float>(bound->descriptor.desc.height));
+
+                if (bound == nullptr || !GpuTexture::Sample(*bound, s, t, lod, rgba)) return Fail(GpuDraw::Failure::Texture, draw, prefetch.texture);
 
                 for (Types::U32 component = 0; component < 4u; ++component)
                 {
                     if (((prefetch.mask >> component) & 1u) == 0u) continue;
+                    if (prefetch.modulated && !ConstColor(environment, setup.modulateSlot, component, factor)) return Fail(GpuDraw::Failure::FragmentInput, draw, setup.modulateSlot);
+                    if (prefetch.modulated) rgba[component] *= factor;
 
                     if (prefetch.half) Ir3::SetHalf(fragmentGroup, lane, prefetch.destination + component,
                                                     static_cast<Types::U16>(Ir3::FloatToHalf(rgba[component], 0u, false)));
@@ -2661,6 +2741,25 @@ static bool ShadeQuads(const GpuExec::Draw& draw, const Setup& setup, RasterStat
         ReportShader("fragment", raster.key, result, draw);
 
         return Fail(GpuDraw::Failure::FragmentShader, draw, result.pc);
+    }
+
+    if (setup.constColorSlot != CONST_SLOT_NONE && raster.targets[0].outputRegid != GpuRegs::REGID_NONE)
+    {
+        const TargetState& target = raster.targets[0];
+
+        for (Types::U32 component = 0; component < 4u; ++component)
+        {
+            float value = 0.0f;
+
+            if (!ConstColor(environment, setup.constColorSlot, component, value)) return Fail(GpuDraw::Failure::FragmentInput, draw, setup.constColorSlot);
+
+            for (Types::U32 lane = 0; lane < count * 4u; ++lane)
+            {
+                if (target.outputHalf) Ir3::SetHalf(fragmentGroup, lane, target.outputRegid + component,
+                                                    static_cast<Types::U16>(Ir3::FloatToHalf(value, 0u, false)));
+                else Ir3::SetFull(fragmentGroup, lane, target.outputRegid + component, AsBits(value));
+            }
+        }
     }
 
     return WriteQuads(draw, setup, raster, quads, count, &result);
@@ -3381,6 +3480,8 @@ static bool DrawOnMetal(const GpuMemory::Space& space, const GpuExec::Draw& draw
         plan.blend = state.blend;
         plan.outputRegid = state.outputRegid;
         plan.outputHalf = state.outputHalf;
+        plan.secondRegid = state.secondRegid;
+        plan.secondHalf = state.secondHalf;
         plan.offsetX = state.offsetX;
         plan.offsetY = state.offsetY;
         plan.samples = state.samples;
@@ -3409,6 +3510,12 @@ struct PassCache
 };
 
 static PassCache passCache;
+
+// O a6xx repete a lista de draws inteira em cada ladrilho, então a mesma geometria volta dezenas de vezes no envio. Os vértices não
+// mudam no meio dele (GpuDraw::ForgetGeometry esvazia isto no começo e a cada troca de tabela de páginas).
+static std::unordered_map<Types::U64, CachedDraw> ringDraws;
+static Types::U64 ringBytes;
+static bool ringCaching;
 
 static Types::U32 ConstDwords(const Types::U32* regs, Types::U32 reg)
 {
@@ -3531,6 +3638,15 @@ static std::unordered_set<Types::U64> gpuGeometryRefused;
 static bool DrawGpuGeometry(GpuExec::Context& context, const GpuMemory::Space& space, const GpuExec::Draw& draw, const Setup& setup, bool binned,
                             Types::U64 signature);
 
+void GpuDraw::ForgetGeometry(bool caching)
+{
+    ringDraws.clear();
+    ringBytes = 0u;
+    static const bool disabled = std::getenv(GpuDraw::NO_VERTEX_CACHE_ENV) != nullptr;
+
+    ringCaching = caching && !disabled;
+}
+
 static CachedDraw* PassEntry(const GpuExec::Draw& draw)
 {
     if (passCache.pass != draw.pass)
@@ -3581,9 +3697,12 @@ bool GpuDraw::Execute(GpuExec::Context& context, const GpuMemory::Space& space, 
     }
 
     CachedDraw* cached = PassEntry(draw);
-    const Types::U64 signature = cached != nullptr ? VertexSignature(context, draw, setup) : 0u;
+    const bool ringCached = cached == nullptr && ringCaching;
+    const Types::U64 signature = cached != nullptr || ringCached ? VertexSignature(context, draw, setup) : 0u;
 
-    if (DrawGpuGeometry(context, space, draw, setup, cached != nullptr, signature))
+    if (ringCached) cached = &ringDraws[signature];
+
+    if (DrawGpuGeometry(context, space, draw, setup, cached != nullptr && !ringCached, signature))
     {
         ++counters.completed;
 
@@ -3613,7 +3732,23 @@ bool GpuDraw::Execute(GpuExec::Context& context, const GpuMemory::Space& space, 
 
         counters.vertexNanos += Clock::HostNanos() - vertexStart;
 
-        if (cached != nullptr)
+        if (ringCached)
+        {
+            // Os ponteiros para dentro do mapa continuam valendo quando ele cresce; o limite só evita guardar geometria demais.
+            cached->valid = ringBytes + built.size() * sizeof(Triangle) <= GpuDraw::PASS_CACHE_BYTES;
+
+            if (cached->valid)
+            {
+                cached->signature = signature;
+                cached->used = used;
+                cached->planes.clear();
+                cached->depthBias.clear();
+                cached->triangles = std::move(built);
+                ringBytes += cached->triangles.size() * sizeof(Triangle);
+                shaded = &cached->triangles;
+            }
+        }
+        else if (cached != nullptr)
         {
             passCache.bytes -= cached->valid ? cached->triangles.size() * sizeof(Triangle) : 0u;
             cached->valid = false;

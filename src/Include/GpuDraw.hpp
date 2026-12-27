@@ -19,6 +19,7 @@ namespace GpuDraw
     static constexpr Types::U32 PROGRAM_CACHE_LIMIT = 4096u;
     static constexpr float W_EPSILON = 1.0e-6f;
     static constexpr const char* DEBUG_PIXEL_ENV = "DM2Q_GPU_DEBUG_PIXEL";
+    static constexpr const char* NO_VERTEX_CACHE_ENV = "DM2Q_GPU_NO_VERTEX_CACHE";
     static constexpr float WINDOW_LIMIT = 4194304.0f;
     static constexpr Types::U32 MIN_BAND_ROWS = 32u;
     static constexpr Types::U32 BANDS_PER_THREAD = 3u;
@@ -114,6 +115,8 @@ namespace GpuDraw
     bool Execute(GpuExec::Context& context, const GpuMemory::Space& space, const GpuExec::Draw& draw);
     bool Dispatch(GpuExec::Context& context, const GpuMemory::Space& space, const GpuExec::Dispatch& dispatch);
     void TrimPrograms();
+    // Esquece os vértices guardados; "caching" diz se os próximos draws podem reusar os de antes.
+    void ForgetGeometry(bool caching);
 
     void DepthScale(const float z[3], Types::I64 area, float scaled[3]);
     float InterpolateDepth(const float scaled[3], Types::I64 edge1, Types::I64 edge2);

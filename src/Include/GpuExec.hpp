@@ -175,9 +175,25 @@ namespace GpuExec
     void ClearObserver();
     void SetPipelineEnabled(bool enabled);
     void SetAsyncCompletion(bool enabled);
+    // Uma thread que não é de núcleo vê o relógio do guest atrasado até uma rodada; o contador da GPU não pode ficar antes do envio.
+    void SetCounterFloor(Types::U64 value);
 
     Result Execute(Types::U32 context, const GpuMemory::Space& space, const Pm4::IbEntry* ibs, Types::U32 count,
                    Types::U32 submission);
+
+    // O A642L não tem fila por hardware: o kernel escreve os pacotes direto no ringbuffer. Estes são os que mexem fora do
+    // contexto de desenho.
+    struct RingHooks
+    {
+        void* opaque;
+        void (*pageTable)(void* opaque, Types::U64 ttbr0, Types::U32 contextIdr);
+        void (*interrupt)(void* opaque);
+        void (*pseudoRegister)(void* opaque, Types::U32 index, Types::U64 value);
+        Types::U64 firstPageTable; // a que vale até o primeiro CP_SMMU_TABLE_UPDATE
+    };
+
+    Result ExecuteRing(Types::U32 context, const GpuMemory::Space& space, const Types::U32* words, Types::U32 dwords,
+                       Types::U32 submission, const RingHooks& hooks);
 
     const Result& Totals();
     void ResetTotals();

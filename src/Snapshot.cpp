@@ -32,7 +32,9 @@
 #include "Memory.hpp"
 #include "Mmu.hpp"
 #include "Peripherals.hpp"
+#include "Apr.hpp"
 #include "Gpr.hpp"
+#include "LpassAudio.hpp"
 #include "Psci.hpp"
 #include "Scm.hpp"
 #include "Smem.hpp"
@@ -52,10 +54,12 @@
 #include "Lz4.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <vector>
 
 #include <fcntl.h>
@@ -216,6 +220,12 @@ static bool LiveGpr()
     return Gpr::IsInitialised();
 }
 
+// Only the M52 opens the APR channel; the module exists where its sound hardware does.
+static bool LiveApr()
+{
+    return LiveDeviceModule(Devices::Module::LpassAudio);
+}
+
 static bool LiveSmmu()
 {
     return LiveDeviceModule(Devices::Module::Smmu);
@@ -311,6 +321,11 @@ static bool LiveUsb()
     return LiveDeviceModule(Devices::Module::Usb);
 }
 
+static bool LiveLpassAudio()
+{
+    return LiveDeviceModule(Devices::Module::LpassAudio);
+}
+
 static constexpr Snapshot::Module DEVICE_BACKED_MODULES[] =
 {
     Snapshot::Module::StubRegions,
@@ -341,7 +356,8 @@ static constexpr Snapshot::Module DEVICE_BACKED_MODULES[] =
     Snapshot::Module::Shrm,
     Snapshot::Module::Ddrss,
     Snapshot::Module::Bluetooth,
-    Snapshot::Module::Usb
+    Snapshot::Module::Usb,
+    Snapshot::Module::LpassAudio
 };
 
 static_assert(sizeof(DEVICE_BACKED_MODULES) / sizeof(DEVICE_BACKED_MODULES[0]) == Devices::MODULE_COUNT,
@@ -397,7 +413,9 @@ static const ModuleRow MODULE_ROWS[Snapshot::MODULE_COUNT] =
     { "Shrm", LiveShrm },
     { "Ddrss", LiveDdrss },
     { "Bluetooth", LiveBluetooth },
-    { "Usb", LiveUsb }
+    { "Usb", LiveUsb },
+    { "LpassAudio", LiveLpassAudio },
+    { "Apr", LiveApr }
 };
 
 static_assert(sizeof(MODULE_ROWS) / sizeof(MODULE_ROWS[0]) == Snapshot::MODULE_COUNT,
@@ -1105,9 +1123,9 @@ static bool LoadIrq(Snapshot::Reader& reader)
         return false;
     }
 
-    if (count != Irq::LineCount())
+    if (count > Irq::LineCount())
     {
-        SetError("this build allocates a different number of interrupt lines than the snapshot was taken with");
+        SetError("this build allocates fewer interrupt lines than the snapshot was taken with");
         return false;
     }
 
@@ -1560,6 +1578,40 @@ static bool LoadVideo(Snapshot::Reader& reader)
 
     return ok;
 }
+
+#if defined(DM2Q_SOC_YUPIK)
+template <typename State, void (*SAVE)(State&)>
+static bool SaveWhole(Snapshot::Writer& writer)
+{
+    State* state = static_cast<State*>(std::calloc(1, sizeof(State)));
+
+    if (!state) return false;
+
+    SAVE(*state);
+
+    const bool ok = writer.WriteBytes(state, sizeof(State));
+
+    std::free(state);
+
+    return ok;
+}
+
+template <typename State, bool (*RESTORE)(const State&)>
+static bool LoadWhole(Snapshot::Reader& reader)
+{
+    State* state = static_cast<State*>(std::calloc(1, sizeof(State)));
+
+    if (!state) return false;
+
+    const bool ok = reader.ReadBytes(state, sizeof(State)) && RESTORE(*state);
+
+    if (!ok) SetError("the sound hardware refused the saved state");
+
+    std::free(state);
+
+    return ok;
+}
+#endif
 
 static bool SaveGpr(Snapshot::Writer& writer)
 {
@@ -2451,6 +2503,19 @@ Types::Status Snapshot::Initialise()
     {
         Snapshot::RegisterModule(Snapshot::Module::Usb, 1, sizeof(UsbHost::SavedState), SaveUsb, LoadUsb);
     }
+#if defined(DM2Q_SOC_YUPIK)
+    if (LiveLpassAudio())
+    {
+        Snapshot::RegisterModule(Snapshot::Module::LpassAudio, 1, sizeof(LpassAudio::SavedState),
+                                 SaveWhole<LpassAudio::SavedState, LpassAudio::SaveState>,
+                                 LoadWhole<LpassAudio::SavedState, LpassAudio::RestoreState>);
+    }
+    if (LiveApr())
+    {
+        Snapshot::RegisterModule(Snapshot::Module::Apr, 1, sizeof(Apr::SavedState), SaveWhole<Apr::SavedState, Apr::SaveState>,
+                                 LoadWhole<Apr::SavedState, Apr::RestoreState>);
+    }
+#endif
 
     gInitialised = true;
 
@@ -2561,6 +2626,10 @@ Types::Status Snapshot::Save(const Snapshot::SaveOptions& options)
     SetError(nullptr);
 
     if (!options.path || options.path[0] == 0) return Types::Status::InvalidArgument;
+
+    // Antes da primeira seção, e não só na da GPU: a thread do anel escreve pixels e carimbos na RAM e levanta a IRQ no GIC, e os dois
+    // são gravados antes dela.
+    Gpu::Drain();
 
     const Types::U64 started = MonotonicNanos();
 
@@ -2768,6 +2837,7 @@ Types::Status Snapshot::Save(const Snapshot::SaveOptions& options)
 Types::Status Snapshot::Load(const Snapshot::LoadOptions& options)
 {
     SetError(nullptr);
+    Gpu::Drain();
 
     if (!options.path || options.path[0] == 0) return Types::Status::InvalidArgument;
 
@@ -2980,6 +3050,22 @@ Types::Status Snapshot::Load(const Snapshot::LoadOptions& options)
 
             if (seen) continue;
 
+#if defined(DM2Q_SOC_YUPIK)
+            // The M52's sound came later than its first snapshots. Their guest never got an answer from it, so the power-on state
+            // is the one it left the hardware in.
+            if (module == Snapshot::Module::LpassAudio)
+            {
+                LpassAudio::Reset();
+                continue;
+            }
+
+            if (module == Snapshot::Module::Apr)
+            {
+                Apr::Reset();
+                continue;
+            }
+#endif
+
             SetErrorModule("a live module has no state in this snapshot, its current state would survive the restore", module);
             ok = false;
         }
@@ -3070,4 +3156,60 @@ Types::Status Snapshot::CloneFile(const char* sourcePath, const char* destinatio
               HostOs::CloneFileFailureHint());
 
     return Types::Status::Unsupported;
+}
+
+static std::mutex gSaveRequestMutex;
+static char gSaveRequestPath[PATH_CAPACITY];
+static std::atomic<bool> gSaveRequested{false};
+
+bool Snapshot::RequestSave(const char* path)
+{
+    if (!path || path[0] == 0 || std::strlen(path) >= PATH_CAPACITY) return false;
+
+    std::lock_guard<std::mutex> lock(gSaveRequestMutex);
+    std::snprintf(gSaveRequestPath, sizeof(gSaveRequestPath), "%s", path);
+    gSaveRequested.store(true);
+
+    return true;
+}
+
+bool Snapshot::SaveRequestPending()
+{
+    return gSaveRequested.load();
+}
+
+bool Snapshot::ServiceSaveRequest()
+{
+    if (!gSaveRequested.exchange(false)) return false;
+
+    char path[PATH_CAPACITY];
+
+    {
+        std::lock_guard<std::mutex> lock(gSaveRequestMutex);
+        std::memcpy(path, gSaveRequestPath, sizeof(path));
+    }
+
+    Snapshot::SaveOptions options = {};
+
+    options.path = path;
+    options.diskPath = nullptr;
+    options.allowIncomplete = false;
+    options.bindDisk = false;
+
+    const Types::Status status = Snapshot::Save(options);
+
+    if (Types::IsOk(status))
+    {
+        LOG_INFO(Log::Category::Machine,
+                 "snapshot %s written on the emulation thread: %llu ms, %llu bytes, %llu RAM pages", path,
+                 static_cast<unsigned long long>(Snapshot::LastSaveNanos() / 1000000ULL),
+                 static_cast<unsigned long long>(Snapshot::LastInfo().fileBytes),
+                 static_cast<unsigned long long>(Snapshot::LastInfo().ramPagesStored));
+    }
+    else
+    {
+        LOG_ERROR(Log::Category::Machine, "snapshot %s refused: %s", path, Snapshot::LastError());
+    }
+
+    return Types::IsOk(status);
 }

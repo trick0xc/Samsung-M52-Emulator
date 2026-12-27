@@ -299,6 +299,14 @@ Types::U32 KgslSmmu::ContextBankTcr(Types::U32 bank)
     return BankWord(bank, Smmu::CB_TCR);
 }
 
+void KgslSmmu::SetContextBankTtbr0(Types::U32 bank, Types::U64 value)
+{
+    if (!registered || bank >= KgslSmmu::CONTEXT_BANK_COUNT) return;
+
+    registerFile[ContextBankOffset(bank, Smmu::CB_TTBR0) / 4ull] = static_cast<Types::U32>(value);
+    registerFile[ContextBankOffset(bank, Smmu::CB_TTBR0 + 4ull) / 4ull] = static_cast<Types::U32>(value >> 32);
+}
+
 Types::U32 KgslSmmu::ContextBankSctlr(Types::U32 bank)
 {
     if (!registered || bank >= KgslSmmu::CONTEXT_BANK_COUNT) return 0u;

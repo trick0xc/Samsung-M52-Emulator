@@ -119,6 +119,11 @@ namespace Gpu
 
     using CompletionNotifier = void (*)();
 
+    // Executa o anel do a6xx numa thread, e não na própria escrita do WPTR com o guest parado.
+    static constexpr const char* RING_THREAD_ENV = "DM2Q_GPU_RING_THREAD";
+    // Espera a thread do anel por até "nanos" de tempo de host. Falso se ela não tinha nada a fazer.
+    bool AwaitRing(Types::U64 nanos);
+
     void StartWorker(std::mutex& deviceMutex, CompletionNotifier notifier);
     void StopWorker();
     bool WorkerActive();

@@ -44,33 +44,62 @@ static constexpr Types::U64 ID_AA64PFR0_BASE = 0x1201111120111112ull;
 static constexpr Types::U64 ID_AA64PFR0_AMU_MASK = 0x0000F00000000000ull;
 static constexpr Types::U64 ID_AA64PFR0_MPAM_MASK = 0x00000F0000000000ull;
 static constexpr Types::U64 ID_AA64PFR0_SVE_MASK = 0x0000000F00000000ull;
+#if defined(DM2Q_SOC_YUPIK)
+// The SM7325 pairs four Cortex-A55 r2p0 with four Cortex-A78 r1p1. The feature fields advertise exactly what the phone's
+// /proc/cpuinfo lists (fp asimd aes pmull sha1 sha2 crc32 atomics fphp asimdhp asimdrdm lrcpc dcpop asimddp): no pointer
+// authentication, BTI, MTE, SHA3, FCMA or I8MM, all of which the Cortex-A710 values below would announce.
+static constexpr Types::U64 ID_AA64PFR0_VALUE = 0x1100000010111112ull;
+#else
 static constexpr Types::U64 ID_AA64PFR0_VALUE =
     ID_AA64PFR0_BASE & ~(ID_AA64PFR0_AMU_MASK | ID_AA64PFR0_MPAM_MASK | ID_AA64PFR0_SVE_MASK);
+#endif
 static constexpr Types::U64 ID_AA64PFR1_BASE = 0x0000000000000221ull;
 static constexpr Types::U64 ID_AA64PFR1_MTE_MASK = 0x0000000000000F00ull;
 static constexpr Types::U64 ID_AA64PFR1_MTE_VALUE = 0x0000000000000100ull;
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U64 ID_AA64PFR1_VALUE = 0x0000000000000010ull;
+#else
 static constexpr Types::U64 ID_AA64PFR1_VALUE = (ID_AA64PFR1_BASE & ~ID_AA64PFR1_MTE_MASK) | ID_AA64PFR1_MTE_VALUE;
+#endif
 static constexpr Types::U64 ID_AA64ISAR0_BASE = 0x0221111110212120ull;
 static constexpr Types::U64 ID_AA64ISAR0_RDM_MASK = 0x00000000F0000000ull;
 static constexpr Types::U64 ID_AA64ISAR0_SM3_SM4_MASK = 0x00000FF000000000ull;
 static constexpr Types::U64 ID_AA64ISAR0_FHM_MASK = 0x000F000000000000ull;
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U64 ID_AA64ISAR0_VALUE = 0x0000100010211120ull;
+#else
 static constexpr Types::U64 ID_AA64ISAR0_VALUE =
     ID_AA64ISAR0_BASE & ~(ID_AA64ISAR0_RDM_MASK | ID_AA64ISAR0_SM3_SM4_MASK | ID_AA64ISAR0_FHM_MASK);
+#endif
 static constexpr Types::U64 ID_AA64ISAR1_BASE = 0x0010111101211052ull;
 static constexpr Types::U64 ID_AA64ISAR1_BF16_MASK = 0x0000F00000000000ull;
 static constexpr Types::U64 ID_AA64ISAR1_APA_MASK = 0x00000000000000F0ull;
 static constexpr Types::U64 ID_AA64ISAR1_APA_VALUE = 0x0000000000000010ull;
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U64 ID_AA64ISAR1_VALUE = 0x0000000000100001ull;
+#else
 static constexpr Types::U64 ID_AA64ISAR1_VALUE =
     (ID_AA64ISAR1_BASE & ~(ID_AA64ISAR1_BF16_MASK | ID_AA64ISAR1_APA_MASK)) | ID_AA64ISAR1_APA_VALUE;
+#endif
 static constexpr Types::U64 ID_AA64ISAR2_VALUE = 0x0000000000000000ull;
 static constexpr Types::U64 ID_AA64MMFR0_VALUE = 0x0000022200101122ull;
 static constexpr Types::U64 ID_AA64MMFR1_BASE = 0x0000000010212122ull;
 static constexpr Types::U64 ID_AA64MMFR1_LO_MASK = 0x00000000000F0000ull;
 static constexpr Types::U64 ID_AA64MMFR1_VALUE = ID_AA64MMFR1_BASE & ~ID_AA64MMFR1_LO_MASK;
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U64 ID_AA64MMFR2_VALUE = 0x0000000000001011ull;
+#else
 static constexpr Types::U64 ID_AA64MMFR2_VALUE = 0x1221011110101011ull;
+#endif
 static constexpr Types::U64 ID_AA64ZFR0_VALUE = 0x0000110100110021ull;
 static constexpr Types::U64 ID_AA64DFR0_VALUE = 0x0000000010305408ull;
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U64 MIDR_VALUE = 0x00000000412FD050ull;
+static constexpr Types::U64 MIDR_BIG_VALUE = 0x00000000411FD411ull;
+static constexpr Types::U32 FIRST_BIG_CORE = 4;
+#else
 static constexpr Types::U64 MIDR_VALUE = 0x00000000412FD471ull;
+#endif
 static constexpr Types::U64 CTR_VALUE = 0x000000008444C004ull;
 static constexpr Types::U64 CLIDR_VALUE = 0x0000000082000023ull;
 static constexpr Types::U64 DCZID_VALUE = 0x0000000000000004ull;
@@ -179,7 +208,11 @@ static constexpr Types::U32 ENC_PMINTENCLR_EL1 = EncodeRegister(3, 0, 9, 14, 2);
 
 static const SysRegEntry SYSREG_DESCRIPTORS[] =
 {
+#if defined(DM2Q_SOC_YUPIK)
+    { ENC_MIDR_EL1, "MIDR_EL1", MIDR_VALUE, 1, KIND_SPECIAL, FLAG_READ_ONLY },
+#else
     { ENC_MIDR_EL1, "MIDR_EL1", MIDR_VALUE, 1, KIND_CONSTANT, FLAG_READ_ONLY },
+#endif
     { ENC_MPIDR_EL1, "MPIDR_EL1", 0, 1, KIND_SPECIAL, FLAG_READ_ONLY },
     { EncodeRegister(3, 0, 0, 0, 6), "REVIDR_EL1", 0, 1, KIND_CONSTANT, FLAG_READ_ONLY },
     { EncodeRegister(3, 1, 0, 0, 7), "AIDR_EL1", 0, 1, KIND_CONSTANT, FLAG_READ_ONLY },
@@ -815,6 +848,9 @@ static Types::U64 ReadSysRegSpecial(CpuState::Core& core, SysRegCoreState& state
 
     switch (entry.encoding)
     {
+#if defined(DM2Q_SOC_YUPIK)
+        case ENC_MIDR_EL1: return core.coreIndex < FIRST_BIG_CORE ? MIDR_VALUE : MIDR_BIG_VALUE;
+#endif
         case ENC_MPIDR_EL1: return MPIDR_RES1 | (Types::U64(core.coreIndex) << MPIDR_AFF1_SHIFT);
         case ENC_CCSIDR_EL1: return ReadCacheSizeId(state);
 

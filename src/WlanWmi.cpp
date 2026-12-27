@@ -1,8 +1,8 @@
 #include "WlanWmi.hpp"
 
 #include "Log.hpp"
-#include "Memory.hpp"
 #include "WlanAir.hpp"
+#include "WlanBus.hpp"
 #include "WlanFw.hpp"
 #include "WlanHtt.hpp"
 
@@ -33,10 +33,12 @@ namespace
     constexpr Types::U32 REG_CHANNEL_LIST_WORDS = 15;
     constexpr Types::U32 REG_RULE_WORDS = 4;
     constexpr Types::U32 REG_FLAG_DFS = 1u << 3;
-    constexpr Types::U32 COUNTRY_ALPHA2 = 'D' | ('E' << 8);
     constexpr Types::U32 DFS_REGION_ETSI = 2;
+#if !defined(DM2Q_SOC_YUPIK)
+    constexpr Types::U32 COUNTRY_ALPHA2 = 'D' | ('E' << 8);
     constexpr Types::U32 REG_DOMAIN_CODE = 0x37;
     constexpr Types::U32 COUNTRY_ID = 276;
+#endif
     constexpr Types::U32 TOTAL_PEERS = 33;
     constexpr Types::U32 MAX_AST_INDEX = 144;
 
@@ -98,6 +100,19 @@ namespace
     constexpr Types::U32 EVENT_PDEV_RESUME = 0x11001;
     constexpr Types::U32 TAG_PDEV_RESUME = 359;
     constexpr Types::U16 HTC_SUSPEND_COMPLETE = 6;
+    constexpr Types::U32 COMMAND_WOW_ENABLE = 0x13004;
+    constexpr Types::U32 COMMAND_WOW_HOST_WAKEUP = 0x13005;
+    constexpr Types::U32 EVENT_WOW_HOST_AWAKE = 0x13001;
+    constexpr Types::U32 TAG_WOW_EVENT_INFO = 49;
+    constexpr Types::U32 WOW_EVENT_WORDS = 5;
+    constexpr Types::U32 WOW_FIELD_REASON = 3;
+    // The host woke by itself, not because of a frame.
+    constexpr Types::U32 WOW_REASON_HOST = 0xFFFFFFFFu;
+#if defined(DM2Q_SOC_YUPIK)
+    constexpr Types::U32 COMMAND_SET_CURRENT_COUNTRY = 0x3A001;
+    constexpr Types::U32 COMMAND_SET_INIT_COUNTRY = 0x3A004;
+    constexpr Types::U32 COUNTRY_BY_ALPHA2 = 0;
+#endif
 
     constexpr Types::U32 SCAN_EVENT_STARTED = 0x1;
     constexpr Types::U32 SCAN_EVENT_COMPLETED = 0x2;
@@ -136,7 +151,12 @@ namespace
     constexpr Types::U32 MAX_LOGGED_COMMANDS = 128;
     constexpr Types::U32 LOGS_PER_COMMAND = 3;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // Reads as 1.0.1.3.229, the firmware the M52 runs (/sys/wifi/wifiver).
+    constexpr Types::U32 FW_BUILD_VERSION = 0x101300E5;
+#else
     constexpr Types::U32 FW_BUILD_VERSION = 0x00100000;
+#endif
     constexpr Types::U32 PHY_CAPABILITY_11AG = 3;
     constexpr Types::U32 RF_CHAINS = 2;
     constexpr Types::U32 HT_CAPABILITIES = 0x0000019B;
@@ -203,6 +223,9 @@ namespace
         Pending pending[MAX_PENDING];
         Types::U8 station[6];
         Peer peers[MAX_PEERS];
+#if defined(DM2Q_SOC_YUPIK)
+        Types::U32 country;
+#endif
     };
 
     State gState = {};
@@ -339,6 +362,30 @@ namespace
         packed.push_back(rule.flags);
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    struct Country
+    {
+        char alpha2[3];
+        Types::U32 id;
+        Types::U32 domain;
+    };
+
+    // From g_all_countries of the M52's driver. The first one is the phone's own (sales code ZTO), and stands for any other.
+    constexpr Country COUNTRIES[] = { { "BR", 76, 0x3F }, { "US", 840, 0x16 }, { "AR", 32, 0xE7 },  { "CL", 152, 0xE4 },
+                                        { "CO", 170, 0x3B }, { "MX", 484, 0x3F }, { "PE", 604, 0x3B },  { "PT", 620, 0x27 },
+                                        { "ES", 724, 0x27 }, { "DE", 276, 0x27 }, { "GB", 826, 0x27 } };
+
+    const Country& FindCountry(Types::U32 alpha2)
+    {
+        for (const Country& country : COUNTRIES)
+        {
+            if ((alpha2 & 0xFFFF) == (Types::U32(country.alpha2[0]) | (Types::U32(country.alpha2[1]) << 8))) return country;
+        }
+
+        return COUNTRIES[0];
+    }
+#endif
+
     void SendRegulatory()
     {
         Types::U32 fixed[REG_CHANNEL_LIST_WORDS] = {};
@@ -347,10 +394,19 @@ namespace
         for (const RegRule& rule : TWO_GHZ_RULES) AddRule(packed, rule);
         for (const RegRule& rule : FIVE_GHZ_RULES) AddRule(packed, rule);
 
+#if defined(DM2Q_SOC_YUPIK)
+        const Country& country = FindCountry(gState.country);
+
+        fixed[3] = gState.country != 0 ? gState.country : Types::U32(country.alpha2[0]) | (Types::U32(country.alpha2[1]) << 8);
+        fixed[4] = DFS_REGION_ETSI;
+        fixed[5] = country.id;
+        fixed[6] = country.domain;
+#else
         fixed[3] = COUNTRY_ALPHA2;
         fixed[4] = DFS_REGION_ETSI;
         fixed[5] = REG_DOMAIN_CODE;
         fixed[6] = COUNTRY_ID;
+#endif
         fixed[7] = 1;
         fixed[9] = 20;
         fixed[10] = 40;
@@ -381,9 +437,16 @@ namespace
         Begin(event, EVENT_READY);
         AddStruct(event, TAG_READY, fixed, READY_WORDS);
         AddTlv(event, TAG_ARRAY_FIXED_STRUCT, nullptr, 0);
+
+#if defined(DM2Q_SOC_YUPIK)
+        // The M52's driver builds its channel list while it handles the ready event, from the rules it already has.
+        SendRegulatory();
+#endif
         Send(event);
         gState.ready = true;
+#if !defined(DM2Q_SOC_YUPIK)
         SendRegulatory();
+#endif
     }
 
     void HandleInit(const Types::U8* tlvs, Types::U32 length)
@@ -548,7 +611,7 @@ namespace
 
         std::vector<Types::U8> frame(frameLength, 0);
 
-        if (frameLength) Memory::ReadBlock(address, frame.data(), frameLength);
+        if (frameLength) WlanBus::Read(address, frame.data(), frameLength);
 
         CompleteManagementTx(descriptor);
 
@@ -731,6 +794,28 @@ namespace
         Send(event);
     }
 
+    void SendHostAwake()
+    {
+        Types::U32 fixed[WOW_EVENT_WORDS] = {};
+
+        fixed[WOW_FIELD_REASON] = WOW_REASON_HOST;
+
+        Event event;
+        Begin(event, EVENT_WOW_HOST_AWAKE);
+        AddStruct(event, TAG_WOW_EVENT_INFO, fixed, WOW_EVENT_WORDS);
+        Send(event);
+    }
+
+#if defined(DM2Q_SOC_YUPIK)
+    // The host waits for the channel list of the country it asked for.
+    void SetCountry(Types::U32 alpha2)
+    {
+        gState.country = alpha2 & 0xFFFF;
+        LOG_INFO(Log::Category::Device, "wlanwmi: country %c%c", static_cast<char>(alpha2), static_cast<char>(alpha2 >> 8));
+        SendRegulatory();
+    }
+#endif
+
     void RunPending(Pending& pending)
     {
         const Action action = pending.action;
@@ -798,16 +883,55 @@ void WlanWmi::HandleCommand(const Types::U8* data, Types::U32 length)
         case COMMAND_REQUEST_STATS: HandleRequestStats(tlvs, tlvBytes); return;
         case COMMAND_PDEV_SUSPEND: WlanFw::SendHtcMessage(HTC_SUSPEND_COMPLETE); return;
         case COMMAND_PDEV_RESUME: SendResume(tlvs, tlvBytes); return;
+        // The driver suspends its bus with the wake-up filters armed while a station is connected, and then waits for the same
+        // answer as a plain suspend.
+        case COMMAND_WOW_ENABLE: WlanFw::SendHtcMessage(HTC_SUSPEND_COMPLETE); return;
+        case COMMAND_WOW_HOST_WAKEUP: SendHostAwake(); return;
+#if defined(DM2Q_SOC_YUPIK)
+        case COMMAND_SET_CURRENT_COUNTRY: SetCountry(Word(tlvs, tlvBytes, 2)); return;
+        case COMMAND_SET_INIT_COUNTRY:
+            if (Word(tlvs, tlvBytes, 2) == COUNTRY_BY_ALPHA2) SetCountry(Word(tlvs, tlvBytes, 3));
+            return;
+#endif
     }
 }
 
-void WlanWmi::Service()
+bool WlanWmi::NextWork(Types::U64& periods)
 {
-    ++gState.tick;
+    bool found = false;
 
-    for (Pending& pending : gState.pending)
+    for (const Pending& pending : gState.pending)
     {
-        if (pending.action != Action::None && pending.due <= gState.tick) RunPending(pending);
+        if (pending.action == Action::None) continue;
+
+        const Types::U64 left = pending.due > gState.tick ? pending.due - gState.tick : 0;
+
+        if (!found || left < periods) periods = left;
+
+        found = true;
+    }
+
+    return found;
+}
+
+void WlanWmi::Service(Types::U64 periods)
+{
+    gState.tick += periods;
+
+    // One call can cover many periods: what fell due in them still happens in its order.
+    while (true)
+    {
+        Pending* first = nullptr;
+
+        for (Pending& pending : gState.pending)
+        {
+            if (pending.action == Action::None || pending.due > gState.tick) continue;
+            if (!first || pending.due < first->due) first = &pending;
+        }
+
+        if (!first) return;
+
+        RunPending(*first);
     }
 }
 

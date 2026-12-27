@@ -7,9 +7,17 @@
 #include "Mmu.hpp"
 #include "Pac.hpp"
 #include "SysReg.hpp"
+#include "Translator.hpp"
 
 #include <atomic>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <map>
+
+#if defined(__SSSE3__)
+#include <immintrin.h>
+#endif
 
 static constexpr Types::U64 INSTRUCTION_SIZE = 4;
 static constexpr Types::U32 ZERO_REGISTER = 31;
@@ -60,18 +68,22 @@ static constexpr Types::U64 PAR_ADDRESS_MASK = 0x000FFFFFFFFFF000ull;
 static constexpr Types::U64 SHAREABILITY_OUTER = 2;
 static constexpr Types::U64 SHAREABILITY_INNER = 3;
 
-struct ExclusiveRecord
+struct alignas(64) ExclusiveRecord
 {
     Types::U64 address;
     Types::U64 size;
     bool valid;
+    Types::U64 value[2];
 };
 
 static ExclusiveRecord gExclusive[Types::NUM_CORES];
-static Types::U64 gSystemSequence = 0;
+// Set once, before any worker starts: guest cores then run on several host threads at the same time. The atomics become host
+// atomics, and a store exclusive succeeds when memory still holds what the load exclusive read.
+static bool gParallel = false;
+static thread_local Types::U64 gSystemSequence = 0;
 static Types::U64 gUndefinedReports = 0;
 static Types::U32 gUndefinedSeen[UNDEFINED_REPORT_LIMIT] = {};
-static Types::U32 gDecodedWord = 0;
+static thread_local Types::U32 gDecodedWord = 0;
 static constexpr Types::U32 SEQUENCE_CRN_MASK = (1u << 1) | (1u << 2) | (1u << 10) | (1u << 12) | (1u << 14);
 
 static void NoteSystemRegisterWrite(Types::U32 raw)
@@ -425,7 +437,7 @@ static void BreakExclusive(Types::U64 address, Types::U64 size)
 
 static Types::Status StoreAndBreak(CpuState::Core& core, Types::U64 address, Types::U32 bytes, Types::U64 value)
 {
-    if (gExclusiveAny.load(std::memory_order_acquire) == 0) return WriteMemory(core, address, bytes, value);
+    if (gParallel || gExclusiveAny.load(std::memory_order_acquire) == 0) return WriteMemory(core, address, bytes, value);
 
     AcquireMemoryLock();
 
@@ -439,6 +451,8 @@ static Types::Status StoreAndBreak(CpuState::Core& core, Types::U64 address, Typ
 
 static Types::Status StoreAndBreakUnprivileged(CpuState::Core& core, Types::U64 address, Types::U32 bytes, Types::U64 value)
 {
+    if (gParallel) return WriteMemoryUnprivileged(core, address, bytes, value);
+
     AcquireMemoryLock();
 
     const Types::Status status = WriteMemoryUnprivileged(core, address, bytes, value);
@@ -1032,7 +1046,7 @@ static Types::Status ExecuteDataProcessingRegister(CpuState::Core& core, const D
 
 static void HandleTlbi(Types::U32 crm, Types::U32 op2, Types::U64 value)
 {
-    Mmu::InvalidateByOperand(crm, op2, value);
+    Mmu::BroadcastInvalidation(crm, op2, value);
 }
 
 static bool IsAddressTranslation(Types::U32 op1, Types::U32 crm, Types::U32 op2)
@@ -1193,6 +1207,21 @@ static Types::Status ExecutePstateWrite(CpuState::Core& core, const Decoder::Ins
     }
 
     return Types::Status::Ok;
+}
+
+// IC IVAU: the code in the page of a guest address changed. An address that translates to no RAM counts as any page.
+static void InvalidateCode(CpuState::Core& core, Types::U64 address)
+{
+    Mmu::TranslationResult translation;
+    Mmu::FaultInfo fault;
+
+    if (Types::IsOk(Mmu::Translate(core, address, Types::AccessType::Read, translation, fault)) && translation.host != nullptr)
+    {
+        Translator::CodeChanged(translation.host);
+        return;
+    }
+
+    Translator::CodeChanged();
 }
 
 static Types::Status ExecuteBranchSystem(CpuState::Core& core, const Decoder::Instruction& instruction, Types::U64 pc, Types::U64& nextPc)
@@ -1368,6 +1397,15 @@ static Types::Status ExecuteBranchSystem(CpuState::Core& core, const Decoder::In
         }
         case Decoder::Op::Wfe:
         {
+            // With the other cores running at the same time the event is moments away, and WFE may always return early.
+            if (gParallel)
+            {
+#if defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+                return Types::Status::Ok;
+            }
+
             RequestExit(core, Types::EXIT_WFI);
             return Types::Status::Ok;
         }
@@ -1375,11 +1413,21 @@ static Types::Status ExecuteBranchSystem(CpuState::Core& core, const Decoder::In
         case Decoder::Op::Yield:
         case Decoder::Op::Sev:
         case Decoder::Op::Sevl:
-        case Decoder::Op::Dsb:
-        case Decoder::Op::Dmb:
         case Decoder::Op::Isb:
         case Decoder::Op::Sb:
         {
+            return Types::Status::Ok;
+        }
+        case Decoder::Op::Dsb:
+        case Decoder::Op::Dmb:
+        {
+            // x86 only lets a later load pass an earlier store, which is what a guest barrier may be there to stop.
+            if (gParallel)
+            {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (instruction.op == Decoder::Op::Dsb) Mmu::WaitForInvalidations();
+            }
+
             return Types::Status::Ok;
         }
         case Decoder::Op::Clrex:
@@ -1427,6 +1475,10 @@ static Types::Status ExecuteBranchSystem(CpuState::Core& core, const Decoder::In
 
             if (crn == SYS_CRN_CACHE)
             {
+                // IC IALLUIS, IC IALLU, IC IVAU
+                if (op1 == 0 && (crm == 1 || crm == 5) && op2 == 0) Translator::CodeChanged();
+                if (op1 == 3 && crm == 5 && op2 == 1) InvalidateCode(core, value);
+
                 if (IsAddressTranslation(op1, crm, op2))
                 {
                     if (!Types::IsOk(ExecuteAddressTranslation(core, op1, crm, op2, value))) return TakeUndefined(core, nextPc);
@@ -1547,6 +1599,64 @@ static Types::U64 AtomicResult(Decoder::Op op, Types::U64 oldValue, Types::U64 o
     return oldValue;
 }
 
+// The host bytes behind a guest address about to be updated atomically; null for device memory.
+static Types::Status AtomicTarget(CpuState::Core& core, Types::U64 address, void*& host)
+{
+    Mmu::TranslationResult translation = {};
+    Mmu::FaultInfo fault = {};
+    const Types::Status status = Mmu::Translate(core, address, Types::AccessType::Write, translation, fault);
+
+    host = Types::IsOk(status) && !translation.device ? translation.host : nullptr;
+
+    return status;
+}
+
+template <typename Word>
+static bool HostCompareExchange(void* host, Types::U64& expected, Types::U64 desired)
+{
+    Word seen = static_cast<Word>(expected);
+    const bool swapped = __atomic_compare_exchange_n(static_cast<Word*>(host), &seen, static_cast<Word>(desired), false, __ATOMIC_SEQ_CST,
+                                                     __ATOMIC_SEQ_CST);
+
+    expected = seen;
+
+    return swapped;
+}
+
+// "expected" comes back holding what memory had.
+static bool CompareExchange(void* host, Types::U32 bytes, Types::U64& expected, Types::U64 desired)
+{
+    if (bytes == 1) return HostCompareExchange<Types::U8>(host, expected, desired);
+    if (bytes == 2) return HostCompareExchange<Types::U16>(host, expected, desired);
+    if (bytes == 4) return HostCompareExchange<Types::U32>(host, expected, desired);
+
+    return HostCompareExchange<Types::U64>(host, expected, desired);
+}
+
+// A pair of 32-bit words is one 64-bit exchange; a pair of 64-bit words needs the 16-byte one.
+static bool CompareExchangePair(void* host, Types::U32 bytes, Types::U64 (&expected)[2], Types::U64 low, Types::U64 high)
+{
+    if (bytes == 4)
+    {
+        Types::U64 joined = Types::U64(static_cast<Types::U32>(expected[0])) | (expected[1] << 32);
+        const bool swapped = HostCompareExchange<Types::U64>(host, joined, Types::U64(static_cast<Types::U32>(low)) | (high << 32));
+
+        expected[0] = static_cast<Types::U32>(joined);
+        expected[1] = joined >> 32;
+
+        return swapped;
+    }
+
+    const unsigned __int128 wanted = (static_cast<unsigned __int128>(expected[1]) << 64) | expected[0];
+    const unsigned __int128 desired = (static_cast<unsigned __int128>(high) << 64) | low;
+    const unsigned __int128 seen = __sync_val_compare_and_swap(static_cast<unsigned __int128*>(host), wanted, desired);
+
+    expected[0] = static_cast<Types::U64>(seen);
+    expected[1] = static_cast<Types::U64>(seen >> 64);
+
+    return seen == wanted;
+}
+
 static Types::Status ExecuteExclusiveLoad(CpuState::Core& core, const Decoder::Instruction& instruction, Types::U64& nextPc, bool isPair)
 {
     const Types::U32 bytes = AccessBytes(instruction);
@@ -1568,6 +1678,8 @@ static Types::Status ExecuteExclusiveLoad(CpuState::Core& core, const Decoder::I
         gExclusive[core.coreIndex % Types::NUM_CORES].address = address;
         gExclusive[core.coreIndex % Types::NUM_CORES].size = total;
         gExclusive[core.coreIndex % Types::NUM_CORES].valid = true;
+        gExclusive[core.coreIndex % Types::NUM_CORES].value[0] = first;
+        gExclusive[core.coreIndex % Types::NUM_CORES].value[1] = second;
         gExclusiveAny.store(1, std::memory_order_release);
     }
 
@@ -1592,6 +1704,32 @@ static Types::Status ExecuteExclusiveStore(CpuState::Core& core, const Decoder::
     const Types::U32 index = core.coreIndex % Types::NUM_CORES;
     Types::Status status = Types::Status::Ok;
     bool granted = false;
+
+    if (gParallel)
+    {
+        ExclusiveRecord& record = gExclusive[index];
+
+        granted = record.valid && record.address == address && record.size == total;
+        record.valid = false;
+
+        if (granted)
+        {
+            void* host = nullptr;
+
+            status = AtomicTarget(core, address, host);
+            if (!Types::IsOk(status)) return TakeDataAbort(core, nextPc, address, total, Types::AccessType::Write, status);
+
+            const Types::U64 low = CpuState::ReadGpr(core, instruction.rd);
+
+            if (host == nullptr) granted = false;
+            else if (isPair) granted = CompareExchangePair(host, bytes, record.value, low, CpuState::ReadGpr(core, instruction.rt2));
+            else granted = CompareExchange(host, bytes, record.value[0], low);
+        }
+
+        CpuState::WriteGpr(core, instruction.rm, granted ? 0 : 1);
+
+        return Types::Status::Ok;
+    }
 
     AcquireMemoryLock();
 
@@ -1627,6 +1765,23 @@ static Types::Status ExecuteCompareAndSwap(CpuState::Core& core, const Decoder::
     const Types::U64 replacement = CpuState::ReadGpr(core, instruction.rd);
 
     Types::U64 oldValue = 0;
+
+    if (gParallel)
+    {
+        void* host = nullptr;
+        const Types::Status target = AtomicTarget(core, address, host);
+
+        if (!Types::IsOk(target)) return TakeDataAbort(core, nextPc, address, bytes, Types::AccessType::Write, target);
+
+        if (host != nullptr)
+        {
+            oldValue = compare;
+            CompareExchange(host, bytes, oldValue, replacement);
+            CpuState::WriteGpr(core, instruction.rm, Truncate(oldValue, bits));
+
+            return Types::Status::Ok;
+        }
+    }
 
     AcquireMemoryLock();
 
@@ -1666,6 +1821,25 @@ static Types::Status ExecuteCompareAndSwapPair(CpuState::Core& core, const Decod
     Types::U64 oldLow = 0;
     Types::U64 oldHigh = 0;
 
+    if (gParallel)
+    {
+        void* host = nullptr;
+        const Types::Status target = AtomicTarget(core, address, host);
+
+        if (!Types::IsOk(target)) return TakeDataAbort(core, nextPc, address, total, Types::AccessType::Write, target);
+
+        if (host != nullptr)
+        {
+            Types::U64 seen[2] = {compareLow, compareHigh};
+
+            CompareExchangePair(host, bytes, seen, replacementLow, replacementHigh);
+            CpuState::WriteGpr(core, statusRegister, Truncate(seen[0], bits));
+            CpuState::WriteGpr(core, statusRegister + 1, Truncate(seen[1], bits));
+
+            return Types::Status::Ok;
+        }
+    }
+
     AcquireMemoryLock();
 
     Types::Status status = ReadMemory(core, address, bytes, oldLow);
@@ -1699,6 +1873,29 @@ static Types::Status ExecuteAtomicReadModifyWrite(CpuState::Core& core, const De
     const Types::U64 operand = Truncate(CpuState::ReadGpr(core, instruction.rm), bits);
 
     Types::U64 oldValue = 0;
+
+    if (gParallel)
+    {
+        void* host = nullptr;
+        const Types::Status target = AtomicTarget(core, address, host);
+
+        if (!Types::IsOk(target)) return TakeDataAbort(core, nextPc, address, bytes, Types::AccessType::Write, target);
+
+        if (host != nullptr)
+        {
+            Types::Status readStatus = ReadMemory(core, address, bytes, oldValue);
+
+            if (!Types::IsOk(readStatus)) return TakeDataAbort(core, nextPc, address, bytes, Types::AccessType::Write, readStatus);
+
+            while (!CompareExchange(host, bytes, oldValue, AtomicResult(instruction.op, Truncate(oldValue, bits), operand, bits)))
+            {
+            }
+
+            CpuState::WriteGpr(core, instruction.rd, Truncate(oldValue, bits));
+
+            return Types::Status::Ok;
+        }
+    }
 
     AcquireMemoryLock();
 
@@ -2060,6 +2257,340 @@ static Types::U64 FloatingMinMaxLane(Types::U64 rawFirst, Types::U64 rawSecond, 
     return negative ? signBit : Types::U64(0);
 }
 
+static Types::U64 FloatingSignBit(Types::U32 elementSize)
+{
+    return Types::U64(1) << ((elementSize * 8u) - 1u);
+}
+
+static Types::U64 FloatingNegateLane(Types::U64 raw, Types::U32 elementSize)
+{
+    return Truncate(raw, elementSize * 8u) ^ FloatingSignBit(elementSize);
+}
+
+static Types::U64 FloatingDefaultNan(Types::U32 elementSize)
+{
+    return FloatingExponentMask(elementSize) | (Types::U64(1) << (FloatingMantissaBits(elementSize) - 1u));
+}
+
+// A NaN the host produced (0/0, inf-inf, sqrt(-1)) has the sign bit set on x86; the Arm default NaN is positive.
+static Types::U64 FloatingResultLane(double value, Types::U32 elementSize)
+{
+    return (value != value) ? FloatingDefaultNan(elementSize) : WriteFloatingLane(value, elementSize);
+}
+
+// FPProcessNaNs: the first signalling NaN, quieted, otherwise the first quiet one.
+static Types::U64 FloatingPropagateNan(Types::U64 first, Types::U64 second, Types::U32 elementSize)
+{
+    if (FloatingLaneIsSignallingNan(first, elementSize)) return QuietFloatingLane(first, elementSize);
+    if (FloatingLaneIsSignallingNan(second, elementSize)) return QuietFloatingLane(second, elementSize);
+
+    return Truncate(FloatingLaneIsNan(first, elementSize) ? first : second, elementSize * 8u);
+}
+
+static Types::U64 FloatingAddLane(Types::U64 first, Types::U64 second, Types::U32 elementSize)
+{
+    const double a = ReadFloatingLane(first, elementSize);
+    const double b = ReadFloatingLane(second, elementSize);
+
+    if (a != a || b != b) return FloatingPropagateNan(first, second, elementSize);
+
+    return FloatingResultLane(a + b, elementSize);
+}
+
+static Types::U64 FloatingSubtractLane(Types::U64 first, Types::U64 second, Types::U32 elementSize)
+{
+    const double a = ReadFloatingLane(first, elementSize);
+    const double b = ReadFloatingLane(second, elementSize);
+
+    if (a != a || b != b) return FloatingPropagateNan(first, second, elementSize);
+
+    return FloatingResultLane(a - b, elementSize);
+}
+
+static Types::U64 FloatingMultiplyLane(Types::U64 first, Types::U64 second, Types::U32 elementSize, bool extended)
+{
+    const double a = ReadFloatingLane(first, elementSize);
+    const double b = ReadFloatingLane(second, elementSize);
+
+    if (a != a || b != b) return FloatingPropagateNan(first, second, elementSize);
+
+    const double value = a * b;
+
+    if (extended && value != value)
+    {
+        const bool negative = (__builtin_signbit(a) != 0) != (__builtin_signbit(b) != 0);
+        return WriteFloatingLane(negative ? -2.0 : 2.0, elementSize);
+    }
+
+    return FloatingResultLane(value, elementSize);
+}
+
+static Types::U64 FloatingDivideLane(Types::U64 first, Types::U64 second, Types::U32 elementSize)
+{
+    const double a = ReadFloatingLane(first, elementSize);
+    const double b = ReadFloatingLane(second, elementSize);
+
+    if (a != a || b != b) return FloatingPropagateNan(first, second, elementSize);
+
+    return FloatingResultLane(a / b, elementSize);
+}
+
+static Types::U64 FloatingSquareRootLane(Types::U64 raw, Types::U32 elementSize)
+{
+    const double value = ReadFloatingLane(raw, elementSize);
+
+    if (value != value) return QuietFloatingLane(raw, elementSize);
+
+    return FloatingResultLane(__builtin_sqrt(value), elementSize);
+}
+
+static Types::U64 FloatingRoundLane(Types::U64 raw, Types::U32 mode, Types::U32 elementSize)
+{
+    const double value = ReadFloatingLane(raw, elementSize);
+    double rounded = value;
+
+    if (value != value) return QuietFloatingLane(raw, elementSize);
+    if (mode == 0) rounded = __builtin_nearbyint(value);
+    if (mode == 1) rounded = __builtin_ceil(value);
+    if (mode == 2) rounded = __builtin_floor(value);
+    if (mode == 3) rounded = __builtin_trunc(value);
+    if (mode == 4) rounded = __builtin_round(value);
+
+    return WriteFloatingLane(rounded, elementSize);
+}
+
+// Precision change; a NaN keeps its sign and the top of its payload.
+static Types::U64 FloatingConvertLane(Types::U64 raw, Types::U32 fromSize, Types::U32 toSize)
+{
+    if (!FloatingLaneIsNan(raw, fromSize)) return WriteFloatingLane(ReadFloatingLane(raw, fromSize), toSize);
+
+    const Types::U32 fromBits = FloatingMantissaBits(fromSize);
+    const Types::U32 toBits = FloatingMantissaBits(toSize);
+    const Types::U64 payload = raw & ((Types::U64(1) << fromBits) - 1u);
+    const Types::U64 moved = (toBits >= fromBits) ? (payload << (toBits - fromBits)) : (payload >> (fromBits - toBits));
+    const Types::U64 sign = ((raw & FloatingSignBit(fromSize)) != 0) ? FloatingSignBit(toSize) : 0;
+
+    return sign | FloatingDefaultNan(toSize) | moved;
+}
+
+// Sum whose rounding error is folded into the last bit, so narrowing it afterwards rounds only once.
+static double AddRoundToOdd(double first, double second)
+{
+    const double sum = first + second;
+
+    if (__builtin_isfinite(sum) == 0) return sum;
+
+    const double partial = sum - first;
+    const double error = (first - (sum - partial)) + (second - partial);
+    Types::U64 bits = DoubleToBits(sum);
+
+    if (error == 0.0 || (bits & 1u) != 0) return sum;
+
+    bits = ((error > 0.0) == (sum > 0.0)) ? (bits + 1u) : (bits - 1u);
+
+    return BitsToDouble(bits);
+}
+
+static double FusedMultiplyAdd(double addend, double a, double b, Types::U32 elementSize)
+{
+    if (elementSize == 8) return __builtin_fma(a, b, addend);
+
+    return AddRoundToOdd(addend, a * b);
+}
+
+// addend + first * second with a single rounding (FPMulAdd). Callers negate the operands, which also flips a NaN's sign.
+static Types::U64 FloatingFusedLane(Types::U64 addend, Types::U64 first, Types::U64 second, Types::U32 elementSize)
+{
+    const double d = ReadFloatingLane(addend, elementSize);
+    const double a = ReadFloatingLane(first, elementSize);
+    const double b = ReadFloatingLane(second, elementSize);
+
+    if (d != d || a != a || b != b)
+    {
+        const bool invalid = (__builtin_isinf(a) != 0 && b == 0.0) || (a == 0.0 && __builtin_isinf(b) != 0);
+
+        if (FloatingLaneIsSignallingNan(addend, elementSize)) return QuietFloatingLane(addend, elementSize);
+        if (d != d && invalid) return FloatingDefaultNan(elementSize);
+        if (FloatingLaneIsSignallingNan(first, elementSize)) return QuietFloatingLane(first, elementSize);
+        if (FloatingLaneIsSignallingNan(second, elementSize)) return QuietFloatingLane(second, elementSize);
+        if (d != d) return Truncate(addend, elementSize * 8u);
+
+        return Truncate((a != a) ? first : second, elementSize * 8u);
+    }
+
+    return FloatingResultLane(FusedMultiplyAdd(d, a, b, elementSize), elementSize);
+}
+
+// FRECPS: 2 - a*b. FRSQRTS: (3 - a*b) / 2, with the halving folded into the operands to keep one rounding.
+static Types::U64 FloatingStepLane(Types::U64 first, Types::U64 second, Types::U32 elementSize, bool squareRoot)
+{
+    const Types::U64 negated = FloatingNegateLane(first, elementSize);
+    double a = ReadFloatingLane(negated, elementSize);
+    double b = ReadFloatingLane(second, elementSize);
+
+    if (a != a || b != b) return FloatingPropagateNan(negated, second, elementSize);
+
+    const double base = squareRoot ? 1.5 : 2.0;
+
+    if ((__builtin_isinf(a) != 0 && b == 0.0) || (a == 0.0 && __builtin_isinf(b) != 0)) return WriteFloatingLane(base, elementSize);
+
+    if (squareRoot)
+    {
+        if (__builtin_fabs(a) > __builtin_fabs(b)) a *= 0.5;
+        else b *= 0.5;
+    }
+
+    return FloatingResultLane(FusedMultiplyAdd(base, a, b, elementSize), elementSize);
+}
+
+static constexpr Types::U32 ReciprocalEstimate(Types::U32 scaled)
+{
+    return (((Types::U32(1) << 19) / ((scaled * 2u) + 1u)) + 1u) / 2u;
+}
+
+struct SquareRootEstimates
+{
+    Types::U16 values[512];
+};
+
+static constexpr SquareRootEstimates BuildSquareRootEstimates()
+{
+    SquareRootEstimates table = {};
+
+    for (Types::U32 scaled = 128; scaled < 512; ++scaled)
+    {
+        const Types::U32 a = (scaled < 256u) ? ((scaled * 2u) + 1u) : ((((scaled >> 1) << 1) + 1u) * 2u);
+        Types::U32 b = 512;
+
+        while (a * (b + 1u) * (b + 1u) < (Types::U32(1) << 28)) ++b;
+
+        table.values[scaled] = static_cast<Types::U16>((b + 1u) / 2u);
+    }
+
+    return table;
+}
+
+static constexpr SquareRootEstimates SQUARE_ROOT_ESTIMATES = BuildSquareRootEstimates();
+
+static Types::U64 FloatingReciprocalEstimateLane(Types::U64 raw, Types::U32 elementSize)
+{
+    const Types::U32 mantissaBits = FloatingMantissaBits(elementSize);
+    const Types::U64 magnitude = Truncate(raw, elementSize * 8u) & ~FloatingSignBit(elementSize);
+    const Types::U64 sign = raw & FloatingSignBit(elementSize);
+    const Types::I32 topExponent = static_cast<Types::I32>(FloatingExponentMask(elementSize) >> mantissaBits);
+
+    if (FloatingLaneIsNan(raw, elementSize)) return QuietFloatingLane(raw, elementSize);
+    if (magnitude == FloatingExponentMask(elementSize)) return sign;
+    if (magnitude < (Types::U64(1) << (mantissaBits - 2u))) return sign | FloatingExponentMask(elementSize);
+
+    Types::I32 exponent = static_cast<Types::I32>(magnitude >> mantissaBits);
+    Types::U64 fraction = (magnitude << (52u - mantissaBits)) & 0xFFFFFFFFFFFFFull;
+
+    if (exponent == 0)
+    {
+        const bool half = (fraction >> 51) != 0;
+
+        exponent = half ? 0 : -1;
+        fraction = (fraction << (half ? 1u : 2u)) & 0xFFFFFFFFFFFFFull;
+    }
+
+    const Types::U32 estimate = ReciprocalEstimate(0x100u | static_cast<Types::U32>(fraction >> 44));
+    Types::I32 resultExponent = (topExponent - 2) - exponent;
+    Types::U64 resultFraction = Types::U64(estimate & 0xFFu) << 44;
+
+    if (resultExponent == 0) resultFraction = (Types::U64(1) << 51) | (resultFraction >> 1);
+    if (resultExponent == -1)
+    {
+        resultFraction = (Types::U64(1) << 50) | (resultFraction >> 2);
+        resultExponent = 0;
+    }
+
+    return sign | (static_cast<Types::U64>(resultExponent) << mantissaBits) | (resultFraction >> (52u - mantissaBits));
+}
+
+static Types::U64 FloatingReciprocalRootEstimateLane(Types::U64 raw, Types::U32 elementSize)
+{
+    const Types::U32 mantissaBits = FloatingMantissaBits(elementSize);
+    const Types::U64 magnitude = Truncate(raw, elementSize * 8u) & ~FloatingSignBit(elementSize);
+    const Types::U64 sign = raw & FloatingSignBit(elementSize);
+    const Types::I32 bias = static_cast<Types::I32>(FloatingExponentMask(elementSize) >> (mantissaBits + 1u));
+
+    if (FloatingLaneIsNan(raw, elementSize)) return QuietFloatingLane(raw, elementSize);
+    if (magnitude == 0) return sign | FloatingExponentMask(elementSize);
+    if (sign != 0) return FloatingDefaultNan(elementSize);
+    if (magnitude == FloatingExponentMask(elementSize)) return 0;
+
+    Types::I32 exponent = static_cast<Types::I32>(magnitude >> mantissaBits);
+    Types::U64 fraction = (magnitude << (52u - mantissaBits)) & 0xFFFFFFFFFFFFFull;
+
+    if (exponent == 0)
+    {
+        while ((fraction >> 51) == 0)
+        {
+            fraction <<= 1;
+            --exponent;
+        }
+
+        fraction = (fraction << 1) & 0xFFFFFFFFFFFFFull;
+    }
+
+    const Types::U32 scaled = ((exponent & 1) == 0) ? (0x100u | static_cast<Types::U32>(fraction >> 44))
+                                                    : (0x80u | static_cast<Types::U32>(fraction >> 45));
+    const Types::U64 resultExponent = static_cast<Types::U64>(((3 * bias) - 1 - exponent) / 2);
+    const Types::U64 resultFraction = Types::U64(SQUARE_ROOT_ESTIMATES.values[scaled] & 0xFFu) << 44;
+
+    return (resultExponent << mantissaBits) | (resultFraction >> (52u - mantissaBits));
+}
+
+static Types::U64 FloatingReciprocalExponentLane(Types::U64 raw, Types::U32 elementSize)
+{
+    const Types::U64 exponentMask = FloatingExponentMask(elementSize);
+    const Types::U64 exponent = raw & exponentMask;
+    const Types::U64 lowestExponent = Types::U64(1) << FloatingMantissaBits(elementSize);
+
+    if (FloatingLaneIsNan(raw, elementSize)) return QuietFloatingLane(raw, elementSize);
+
+    return (raw & FloatingSignBit(elementSize)) | ((exponent == 0) ? (exponentMask - lowestExponent) : (~exponent & exponentMask));
+}
+
+// Double to single rounding to odd (FCVTXN): never rounds up to infinity, and an inexact result has its last bit set.
+static Types::U64 FloatingNarrowToOdd(Types::U64 raw)
+{
+    const double value = BitsToDouble(raw);
+
+    if (value != value) return FloatingConvertLane(raw, 8, 4);
+
+    const float nearest = static_cast<float>(value);
+    Types::U64 bits = SingleToBits(nearest);
+
+    if (static_cast<double>(nearest) == value) return bits;
+    if (__builtin_fabs(static_cast<double>(nearest)) > __builtin_fabs(value)) bits -= 1u;
+
+    return bits | 1u;
+}
+
+// Integer to floating point with one rounding: a 64-bit integer does not fit a double, so its low bits are made sticky.
+static Types::U64 IntegerToFloatingLane(Types::U64 value, bool isSigned, Types::U32 fractionBits, Types::U32 elementSize)
+{
+    const bool negative = isSigned && (value >> 63) != 0;
+    const Types::U64 magnitude = negative ? (0u - value) : value;
+    double converted = 0.0;
+
+    if (elementSize == 8 || (magnitude >> 53) == 0) converted = static_cast<double>(magnitude);
+    else converted = static_cast<double>((magnitude >> 11) | (((magnitude & 0x7FFu) != 0) ? 1u : 0u)) * 2048.0;
+
+    if (negative) converted = -converted;
+    if (fractionBits != 0) converted = __builtin_ldexp(converted, -static_cast<int>(fractionBits));
+
+    return WriteFloatingLane(converted, elementSize);
+}
+
+static __int128 SaturatingLeftShift(__int128 value, Types::I32 amount)
+{
+    // Beyond 64 places every non-zero lane saturates whatever the exact amount; more would overflow the 128 bits.
+    return value << ((amount > 63) ? 63 : amount);
+}
+
 static Types::U64 ShiftLane(Types::U64 value, Types::I64 amount, Types::U32 bits, bool signedShift)
 {
     if (amount >= static_cast<Types::I64>(bits)) return 0;
@@ -2113,6 +2644,7 @@ static Types::U64 SimdIntegerLane(Decoder::Op op, Types::U64 a, Types::U64 b, Ty
     const Types::U64 ones = Truncate(~Types::U64(0), bits);
     const Types::I64 sa = static_cast<Types::I64>(SignExtendBits(a, bits));
     const Types::I64 sb = static_cast<Types::I64>(SignExtendBits(b, bits));
+    const Types::I64 sd = static_cast<Types::I64>(SignExtendBits(d, bits));
 
     switch (op)
     {
@@ -2169,24 +2701,36 @@ static Types::U64 SimdIntegerLane(Decoder::Op op, Types::U64 a, Types::U64 b, Ty
         {
             const Types::I32 amount = ShiftAmountFromLane(b);
             if (amount < 0) return Truncate(static_cast<Types::U64>(sa >> ((-amount > 63) ? 63 : -amount)), bits);
-            return SaturateSignedWide(static_cast<__int128>(sa) << ((amount > 127) ? 127 : amount), bits);
+            return SaturateSignedWide(SaturatingLeftShift(sa, amount), bits);
         }
         case Decoder::Op::SrshlVec: return Truncate(static_cast<Types::U64>(static_cast<Types::I64>(
             RoundingShift(sa, ShiftAmountFromLane(b)))), bits);
-        case Decoder::Op::SqrshlVec: return SaturateSignedWide(RoundingShift(sa, ShiftAmountFromLane(b)), bits);
+        case Decoder::Op::SqrshlVec:
+        {
+            const Types::I32 amount = ShiftAmountFromLane(b);
+            return SaturateSignedWide((amount < 0) ? RoundingShift(sa, amount) : SaturatingLeftShift(sa, amount), bits);
+        }
         case Decoder::Op::UqshlVec:
         {
             const Types::I32 amount = ShiftAmountFromLane(b);
             if (amount < 0) return (-amount > 63) ? 0 : (a >> -amount);
-            return SaturateUnsignedWide(static_cast<__int128>(a) << ((amount > 127) ? 127 : amount), bits);
+            return SaturateUnsignedWide(SaturatingLeftShift(static_cast<__int128>(a), amount), bits);
         }
         case Decoder::Op::UrshlVec: return Truncate(static_cast<Types::U64>(static_cast<Types::I64>(
             RoundingShift(static_cast<__int128>(a), ShiftAmountFromLane(b)))), bits);
-        case Decoder::Op::UqrshlVec: return SaturateUnsignedWide(RoundingShift(static_cast<__int128>(a),
-            ShiftAmountFromLane(b)), bits);
+        case Decoder::Op::UqrshlVec:
+        {
+            const Types::I32 amount = ShiftAmountFromLane(b);
+            const __int128 wide = static_cast<__int128>(a);
+            return SaturateUnsignedWide((amount < 0) ? RoundingShift(wide, amount) : SaturatingLeftShift(wide, amount), bits);
+        }
         case Decoder::Op::SqdmulhVec: return SaturateSignedWide((static_cast<__int128>(sa) * sb * 2) >> bits, bits);
         case Decoder::Op::SqrdmulhVec: return SaturateSignedWide(((static_cast<__int128>(sa) * sb * 2)
             + (static_cast<__int128>(1) << (bits - 1))) >> bits, bits);
+        case Decoder::Op::SqrdmlahVec: return SaturateSignedWide(((static_cast<__int128>(sd) << bits)
+            + (static_cast<__int128>(sa) * sb * 2) + (static_cast<__int128>(1) << (bits - 1))) >> bits, bits);
+        case Decoder::Op::SqrdmlshVec: return SaturateSignedWide(((static_cast<__int128>(sd) << bits)
+            - (static_cast<__int128>(sa) * sb * 2) + (static_cast<__int128>(1) << (bits - 1))) >> bits, bits);
         default: break;
     }
 
@@ -2343,31 +2887,34 @@ static void ExecuteSimdIntegerThreeSame(CpuState::Core& core, const Decoder::Ins
 
 static bool IsPairwiseFloatingOp(Decoder::Op op)
 {
-    return op == Decoder::Op::FaddpVec || op == Decoder::Op::FmaxpVec || op == Decoder::Op::FminpVec;
+    return op == Decoder::Op::FaddpVec || op == Decoder::Op::FmaxpVec || op == Decoder::Op::FminpVec
+        || op == Decoder::Op::FmaxnmpVec || op == Decoder::Op::FminnmpVec;
 }
 
-static void FloatingLaneResult(Decoder::Op op, double a, double b, double d, Types::U64 ones, Types::U64& encoded,
+static void FloatingLaneResult(Decoder::Op op, double a, double b, Types::U64 rawD, Types::U64 ones, Types::U64& encoded,
                                Types::U32 elementSize, Types::U64 rawA, Types::U64 rawB)
 {
     switch (op)
     {
         case Decoder::Op::FaddVec:
-        case Decoder::Op::FaddpVec: encoded = WriteFloatingLane(a + b, elementSize); return;
-        case Decoder::Op::FsubVec: encoded = WriteFloatingLane(a - b, elementSize); return;
-        case Decoder::Op::FmulVec:
-        case Decoder::Op::FmulxVec: encoded = WriteFloatingLane(a * b, elementSize); return;
-        case Decoder::Op::FdivVec: encoded = WriteFloatingLane(a / b, elementSize); return;
+        case Decoder::Op::FaddpVec: encoded = FloatingAddLane(rawA, rawB, elementSize); return;
+        case Decoder::Op::FsubVec: encoded = FloatingSubtractLane(rawA, rawB, elementSize); return;
+        case Decoder::Op::FmulVec: encoded = FloatingMultiplyLane(rawA, rawB, elementSize, false); return;
+        case Decoder::Op::FmulxVec: encoded = FloatingMultiplyLane(rawA, rawB, elementSize, true); return;
+        case Decoder::Op::FdivVec: encoded = FloatingDivideLane(rawA, rawB, elementSize); return;
         case Decoder::Op::FmaxVec:
         case Decoder::Op::FmaxpVec: encoded = FloatingMinMaxLane(rawA, rawB, elementSize, false, false); return;
         case Decoder::Op::FminVec:
         case Decoder::Op::FminpVec: encoded = FloatingMinMaxLane(rawA, rawB, elementSize, true, false); return;
+        case Decoder::Op::FmaxnmpVec:
         case Decoder::Op::FmaxnmVec: encoded = FloatingMinMaxLane(rawA, rawB, elementSize, false, true); return;
+        case Decoder::Op::FminnmpVec:
         case Decoder::Op::FminnmVec: encoded = FloatingMinMaxLane(rawA, rawB, elementSize, true, true); return;
-        case Decoder::Op::FabdVec: encoded = WriteFloatingLane((a - b) < 0.0 ? (b - a) : (a - b), elementSize); return;
-        case Decoder::Op::FmlaVec: encoded = WriteFloatingLane(d + (a * b), elementSize); return;
-        case Decoder::Op::FmlsVec: encoded = WriteFloatingLane(d - (a * b), elementSize); return;
-        case Decoder::Op::FrecpsVec: encoded = WriteFloatingLane(2.0 - (a * b), elementSize); return;
-        case Decoder::Op::FrsqrtsVec: encoded = WriteFloatingLane((3.0 - (a * b)) / 2.0, elementSize); return;
+        case Decoder::Op::FabdVec: encoded = FloatingSubtractLane(rawA, rawB, elementSize) & ~FloatingSignBit(elementSize); return;
+        case Decoder::Op::FmlaVec: encoded = FloatingFusedLane(rawD, rawA, rawB, elementSize); return;
+        case Decoder::Op::FmlsVec: encoded = FloatingFusedLane(rawD, FloatingNegateLane(rawA, elementSize), rawB, elementSize); return;
+        case Decoder::Op::FrecpsVec: encoded = FloatingStepLane(rawA, rawB, elementSize, false); return;
+        case Decoder::Op::FrsqrtsVec: encoded = FloatingStepLane(rawA, rawB, elementSize, true); return;
         case Decoder::Op::FcmeqVec: encoded = (a == b) ? ones : 0; return;
         case Decoder::Op::FcmgeVec: encoded = (a >= b) ? ones : 0; return;
         case Decoder::Op::FcmgtVec: encoded = (a > b) ? ones : 0; return;
@@ -2414,7 +2961,7 @@ static void ExecuteSimdFloatingThreeSame(CpuState::Core& core, const Decoder::In
 
         const double first = ReadFloatingLane(rawFirst, elementSize);
         const double second = ReadFloatingLane(rawSecond, elementSize);
-        const double accumulator = ReadFloatingLane(VectorLane(destination, elementSize, lane), elementSize);
+        const Types::U64 accumulator = VectorLane(destination, elementSize, lane);
         Types::U64 encoded = 0;
 
         FloatingLaneResult(instruction.op, first, second, accumulator, ones, encoded, elementSize, rawFirst, rawSecond);
@@ -2430,6 +2977,7 @@ static void ExecuteSimdTwoRegister(CpuState::Core& core, const Decoder::Instruct
     const Types::U32 elementSize = instruction.elementSize;
     const Types::U64 ones = Truncate(~Types::U64(0), bits);
     const CpuState::Vector source = core.v[instruction.rn];
+    const CpuState::Vector destination = core.v[instruction.rd];
 
     CpuState::Vector result;
     result.lo = 0;
@@ -2489,14 +3037,9 @@ static void ExecuteSimdTwoRegister(CpuState::Core& core, const Decoder::Instruct
             case Decoder::Op::CmgeZeroVec: value = (sa >= 0) ? ones : 0; break;
             case Decoder::Op::CmleZeroVec: value = (sa <= 0) ? ones : 0; break;
             case Decoder::Op::CmltZeroVec: value = (sa < 0) ? ones : 0; break;
-            case Decoder::Op::FabsVec:
-            {
-                const double x = ReadFloatingLane(a, elementSize);
-                value = WriteFloatingLane(x < 0.0 ? -x : x, elementSize);
-                break;
-            }
-            case Decoder::Op::FnegVec: value = WriteFloatingLane(-ReadFloatingLane(a, elementSize), elementSize); break;
-            case Decoder::Op::FsqrtVec: value = WriteFloatingLane(__builtin_sqrt(ReadFloatingLane(a, elementSize)), elementSize); break;
+            case Decoder::Op::FabsVec: value = a & ~FloatingSignBit(elementSize); break;
+            case Decoder::Op::FnegVec: value = FloatingNegateLane(a, elementSize); break;
+            case Decoder::Op::FsqrtVec: value = FloatingSquareRootLane(a, elementSize); break;
             case Decoder::Op::ScvtfVec: value = WriteFloatingLane(static_cast<double>(sa), elementSize); break;
             case Decoder::Op::UcvtfVec: value = WriteFloatingLane(static_cast<double>(a), elementSize); break;
             case Decoder::Op::FcvtzsVec:
@@ -2524,21 +3067,7 @@ static void ExecuteSimdTwoRegister(CpuState::Core& core, const Decoder::Instruct
             case Decoder::Op::FrintZVec:
             case Decoder::Op::FrintAVec:
             case Decoder::Op::FrintXVec:
-            case Decoder::Op::FrintIVec:
-            {
-                const double x = ReadFloatingLane(a, elementSize);
-                const Types::U32 mode = VectorRoundingMode(instruction.op);
-                double rounded = x;
-
-                if (mode == 0) rounded = __builtin_nearbyint(x);
-                if (mode == 1) rounded = __builtin_ceil(x);
-                if (mode == 2) rounded = __builtin_floor(x);
-                if (mode == 3) rounded = __builtin_trunc(x);
-                if (mode == 4) rounded = __builtin_round(x);
-
-                value = WriteFloatingLane(rounded, elementSize);
-                break;
-            }
+            case Decoder::Op::FrintIVec: value = FloatingRoundLane(a, VectorRoundingMode(instruction.op), elementSize); break;
             case Decoder::Op::Frint32ZVec:
             case Decoder::Op::Frint32XVec:
             case Decoder::Op::Frint64ZVec:
@@ -2552,9 +3081,23 @@ static void ExecuteSimdTwoRegister(CpuState::Core& core, const Decoder::Instruct
                                           elementSize);
                 break;
             }
-            case Decoder::Op::FrecpeVec: value = WriteFloatingLane(1.0 / ReadFloatingLane(a, elementSize), elementSize); break;
-            case Decoder::Op::FrsqrteVec:
-                value = WriteFloatingLane(1.0 / __builtin_sqrt(ReadFloatingLane(a, elementSize)), elementSize);
+            case Decoder::Op::FrecpeVec: value = FloatingReciprocalEstimateLane(a, elementSize); break;
+            case Decoder::Op::FrsqrteVec: value = FloatingReciprocalRootEstimateLane(a, elementSize); break;
+            case Decoder::Op::FrecpxVec: value = FloatingReciprocalExponentLane(a, elementSize); break;
+            case Decoder::Op::UrecpeVec:
+                value = ((a >> 31) == 0) ? ones : (Types::U64(ReciprocalEstimate(static_cast<Types::U32>(a >> 23))) << 23);
+                break;
+            case Decoder::Op::UrsqrteVec:
+                value = ((a >> 30) == 0) ? ones : (Types::U64(SQUARE_ROOT_ESTIMATES.values[a >> 23]) << 23);
+                break;
+            case Decoder::Op::SuqaddVec:
+            {
+                const Types::I64 previous = static_cast<Types::I64>(SignExtendBits(VectorLane(destination, elementSize, lane), bits));
+                value = SaturateSignedWide(static_cast<__int128>(previous) + static_cast<__int128>(a), bits);
+                break;
+            }
+            case Decoder::Op::UsqaddVec:
+                value = SaturateUnsignedWide(static_cast<__int128>(VectorLane(destination, elementSize, lane)) + sa, bits);
                 break;
             case Decoder::Op::FcmgtZeroVec: value = (ReadFloatingLane(a, elementSize) > 0.0) ? ones : 0; break;
             case Decoder::Op::FcmgeZeroVec: value = (ReadFloatingLane(a, elementSize) >= 0.0) ? ones : 0; break;
@@ -3082,7 +3625,7 @@ static void ExecuteSimdWideningExtra(CpuState::Core& core, const Decoder::Instru
         case Decoder::Op::UqxtnVec:
         case Decoder::Op::SqxtunVec:
         {
-            const Types::U32 narrowLanes = 8u / elementSize;
+            const Types::U32 narrowLanes = (lanes == 1u) ? 1u : (8u / elementSize);
 
             if (instruction.is64Bit) result = destination;
 
@@ -3147,7 +3690,8 @@ static void ExecuteSimdWideningExtra(CpuState::Core& core, const Decoder::Instru
                 break;
             case Decoder::Op::SqdmlalVec:
                 value = SaturateSignedWide(static_cast<__int128>(static_cast<Types::I64>(SignExtendBits(d, bits * 2u)))
-                    + static_cast<__int128>(SaturateSignedWide(static_cast<__int128>(sa) * sb * 2, bits * 2u)), bits * 2u);
+                    + static_cast<__int128>(static_cast<Types::I64>(SignExtendBits(
+                        SaturateSignedWide(static_cast<__int128>(sa) * sb * 2, bits * 2u), bits * 2u))), bits * 2u);
                 break;
             case Decoder::Op::SqdmlslVec:
                 value = SaturateSignedWide(static_cast<__int128>(static_cast<Types::I64>(SignExtendBits(d, bits * 2u)))
@@ -3245,13 +3789,15 @@ static void ExecuteSimdComplexAdd(CpuState::Core& core, const Decoder::Instructi
     for (Types::U32 pair = 0; pair < pairs; ++pair)
     {
         const Types::U32 lane = pair * 2u;
-        const double realLeft = ReadFloatingLane(VectorLane(left, elementSize, lane), elementSize);
-        const double imagLeft = ReadFloatingLane(VectorLane(left, elementSize, lane + 1u), elementSize);
-        const double realRight = ReadFloatingLane(VectorLane(right, elementSize, lane), elementSize);
-        const double imagRight = ReadFloatingLane(VectorLane(right, elementSize, lane + 1u), elementSize);
+        const Types::U64 realLeft = VectorLane(left, elementSize, lane);
+        const Types::U64 imagLeft = VectorLane(left, elementSize, lane + 1u);
+        const Types::U64 realRight = VectorLane(right, elementSize, lane);
+        const Types::U64 imagRight = VectorLane(right, elementSize, lane + 1u);
+        const Types::U64 realTerm = upper ? imagRight : FloatingNegateLane(imagRight, elementSize);
+        const Types::U64 imagTerm = upper ? FloatingNegateLane(realRight, elementSize) : realRight;
 
-        SetVectorLane(result, elementSize, lane, WriteFloatingLane(realLeft + (upper ? imagRight : -imagRight), elementSize));
-        SetVectorLane(result, elementSize, lane + 1u, WriteFloatingLane(imagLeft + (upper ? -realRight : realRight), elementSize));
+        SetVectorLane(result, elementSize, lane, FloatingAddLane(realLeft, realTerm, elementSize));
+        SetVectorLane(result, elementSize, lane + 1u, FloatingAddLane(imagLeft, imagTerm, elementSize));
     }
 
     core.v[instruction.rd] = result;
@@ -3278,17 +3824,49 @@ static void ExecuteSimdComplexMultiplyAdd(CpuState::Core& core, const Decoder::I
     {
         const Types::U32 lane = pair * 2u;
         const Types::U32 base = indexed ? (static_cast<Types::U32>(instruction.index) * 2u) : lane;
-        const double factor = ReadFloatingLane(VectorLane(left, elementSize, lane + flip), elementSize);
-        const double realSource = ReadFloatingLane(VectorLane(right, elementSize, base + flip), elementSize);
-        const double imagSource = ReadFloatingLane(VectorLane(right, elementSize, base + 1u - flip), elementSize);
-        const double realTerm = negateReal ? -realSource : realSource;
-        const double imagTerm = negateImaginary ? -imagSource : imagSource;
+        const Types::U64 factor = VectorLane(left, elementSize, lane + flip);
+        const Types::U64 realSource = VectorLane(right, elementSize, base + flip);
+        const Types::U64 imagSource = VectorLane(right, elementSize, base + 1u - flip);
+        const Types::U64 realTerm = negateReal ? FloatingNegateLane(realSource, elementSize) : realSource;
+        const Types::U64 imagTerm = negateImaginary ? FloatingNegateLane(imagSource, elementSize) : imagSource;
+        const Types::U64 realBase = VectorLane(accumulator, elementSize, lane);
+        const Types::U64 imagBase = VectorLane(accumulator, elementSize, lane + 1u);
 
-        const double realOut = ReadFloatingLane(VectorLane(accumulator, elementSize, lane), elementSize) + (factor * realTerm);
-        const double imagOut = ReadFloatingLane(VectorLane(accumulator, elementSize, lane + 1u), elementSize) + (factor * imagTerm);
+        SetVectorLane(result, elementSize, lane, FloatingFusedLane(realBase, factor, realTerm, elementSize));
+        SetVectorLane(result, elementSize, lane + 1u, FloatingFusedLane(imagBase, factor, imagTerm, elementSize));
+    }
 
-        SetVectorLane(result, elementSize, lane, WriteFloatingLane(realOut, elementSize));
-        SetVectorLane(result, elementSize, lane + 1u, WriteFloatingLane(imagOut, elementSize));
+    core.v[instruction.rd] = result;
+}
+
+// The exact single-precision encoding of a half, with a signalling NaN left signalling.
+static Types::U64 WidenHalfLane(Types::U64 raw)
+{
+    if (!FloatingLaneIsNan(raw, 2)) return SingleToBits(static_cast<float>(HalfToDouble(raw)));
+
+    return ((raw & 0x8000u) << 16) | 0x7F800000u | ((raw & 0x3FFu) << 13);
+}
+
+static void ExecuteSimdFusedWidening(CpuState::Core& core, const Decoder::Instruction& instruction)
+{
+    const bool indexed = instruction.op == Decoder::Op::FmlalElem || instruction.op == Decoder::Op::FmlslElem;
+    const bool subtract = instruction.op == Decoder::Op::FmlslVec || instruction.op == Decoder::Op::FmlslElem;
+    const Types::U32 lanes = instruction.elementCount;
+    const Types::U32 base = (instruction.index2 != 0) ? lanes : 0u;
+    const CpuState::Vector left = core.v[instruction.rn];
+    const CpuState::Vector right = core.v[instruction.rm];
+    const CpuState::Vector destination = core.v[instruction.rd];
+
+    CpuState::Vector result;
+    result.lo = 0;
+    result.hi = 0;
+
+    for (Types::U32 lane = 0; lane < lanes; ++lane)
+    {
+        const Types::U64 a = WidenHalfLane(VectorLane(left, 2, base + lane));
+        const Types::U64 b = WidenHalfLane(VectorLane(right, 2, indexed ? instruction.index : (base + lane)));
+
+        SetVectorLane(result, 4, lane, FloatingFusedLane(VectorLane(destination, 4, lane), subtract ? FloatingNegateLane(a, 4) : a, b, 4));
     }
 
     core.v[instruction.rd] = result;
@@ -3314,6 +3892,8 @@ static void ExecuteSimdIndexedElement(CpuState::Core& core, const Decoder::Instr
         case Decoder::Op::MlsElem:
         case Decoder::Op::SqdmulhElem:
         case Decoder::Op::SqrdmulhElem:
+        case Decoder::Op::SqrdmlahElem:
+        case Decoder::Op::SqrdmlshElem:
         {
             for (Types::U32 lane = 0; lane < lanes; ++lane)
             {
@@ -3335,6 +3915,8 @@ static void ExecuteSimdIndexedElement(CpuState::Core& core, const Decoder::Instr
                     value = SaturateSignedWide(((static_cast<__int128>(sa) * sb * 2)
                         + (static_cast<__int128>(1) << (bits - 1))) >> bits, bits);
                 }
+                if (instruction.op == Decoder::Op::SqrdmlahElem) value = SimdIntegerLane(Decoder::Op::SqrdmlahVec, a, element, d, bits);
+                if (instruction.op == Decoder::Op::SqrdmlshElem) value = SimdIntegerLane(Decoder::Op::SqrdmlshVec, a, element, d, bits);
 
                 SetVectorLane(result, elementSize, lane, value);
             }
@@ -3347,18 +3929,21 @@ static void ExecuteSimdIndexedElement(CpuState::Core& core, const Decoder::Instr
         case Decoder::Op::FmlsElem:
         case Decoder::Op::FmulxElem:
         {
-            const double b = ReadFloatingLane(element, elementSize);
-
             for (Types::U32 lane = 0; lane < lanes; ++lane)
             {
-                const double a = ReadFloatingLane(VectorLane(left, elementSize, lane), elementSize);
-                const double d = ReadFloatingLane(VectorLane(destination, elementSize, lane), elementSize);
-                double value = a * b;
+                const Types::U64 a = VectorLane(left, elementSize, lane);
+                const Types::U64 d = VectorLane(destination, elementSize, lane);
+                Types::U64 value = 0;
 
-                if (instruction.op == Decoder::Op::FmlaElem) value = d + (a * b);
-                if (instruction.op == Decoder::Op::FmlsElem) value = d - (a * b);
+                if (instruction.op == Decoder::Op::FmulElem) value = FloatingMultiplyLane(a, element, elementSize, false);
+                if (instruction.op == Decoder::Op::FmulxElem) value = FloatingMultiplyLane(a, element, elementSize, true);
+                if (instruction.op == Decoder::Op::FmlaElem) value = FloatingFusedLane(d, a, element, elementSize);
+                if (instruction.op == Decoder::Op::FmlsElem)
+                {
+                    value = FloatingFusedLane(d, FloatingNegateLane(a, elementSize), element, elementSize);
+                }
 
-                SetVectorLane(result, elementSize, lane, WriteFloatingLane(value, elementSize));
+                SetVectorLane(result, elementSize, lane, value);
             }
 
             core.v[instruction.rd] = result;
@@ -3388,7 +3973,8 @@ static void ExecuteSimdIndexedElement(CpuState::Core& core, const Decoder::Instr
             case Decoder::Op::SqdmullElem: value = SaturateSignedWide(static_cast<__int128>(sa) * sb * 2, bits * 2u); break;
             case Decoder::Op::SqdmlalElem:
                 value = SaturateSignedWide(static_cast<__int128>(static_cast<Types::I64>(SignExtendBits(d, bits * 2u)))
-                    + static_cast<__int128>(SaturateSignedWide(static_cast<__int128>(sa) * sb * 2, bits * 2u)), bits * 2u);
+                    + static_cast<__int128>(static_cast<Types::I64>(SignExtendBits(
+                        SaturateSignedWide(static_cast<__int128>(sa) * sb * 2, bits * 2u), bits * 2u))), bits * 2u);
                 break;
             case Decoder::Op::SqdmlslElem:
                 value = SaturateSignedWide(static_cast<__int128>(static_cast<Types::I64>(SignExtendBits(d, bits * 2u)))
@@ -3760,7 +4346,14 @@ static void ExecuteSimdFloatingConvert(CpuState::Core& core, const Decoder::Inst
     result.lo = 0;
     result.hi = 0;
 
-    if (instruction.op == Decoder::Op::FcvtnVec)
+    if (instruction.op == Decoder::Op::FcvtxnScalar)
+    {
+        result.lo = FloatingNarrowToOdd(source.lo);
+        core.v[instruction.rd] = result;
+        return;
+    }
+
+    if (instruction.op == Decoder::Op::FcvtnVec || instruction.op == Decoder::Op::FcvtxnVec)
     {
         const Types::U32 narrow = elementSize / 2u;
 
@@ -3768,9 +4361,11 @@ static void ExecuteSimdFloatingConvert(CpuState::Core& core, const Decoder::Inst
 
         for (Types::U32 lane = 0; lane < lanes; ++lane)
         {
-            const double value = ReadFloatingLane(VectorLane(source, elementSize, lane), elementSize);
+            const Types::U64 raw = VectorLane(source, elementSize, lane);
+            const Types::U64 value = (instruction.op == Decoder::Op::FcvtxnVec) ? FloatingNarrowToOdd(raw)
+                                                                                : FloatingConvertLane(raw, elementSize, narrow);
 
-            SetVectorLane(result, narrow, (instruction.is64Bit ? lanes : 0u) + lane, WriteFloatingLane(value, narrow));
+            SetVectorLane(result, narrow, (instruction.is64Bit ? lanes : 0u) + lane, value);
         }
 
         if (!instruction.is64Bit) result.hi = 0;
@@ -3784,9 +4379,7 @@ static void ExecuteSimdFloatingConvert(CpuState::Core& core, const Decoder::Inst
 
     for (Types::U32 lane = 0; lane < lanes; ++lane)
     {
-        const double value = ReadFloatingLane(VectorLane(source, narrow, base + lane), narrow);
-
-        SetVectorLane(result, elementSize, lane, WriteFloatingLane(value, elementSize));
+        SetVectorLane(result, elementSize, lane, FloatingConvertLane(VectorLane(source, narrow, base + lane), narrow, elementSize));
     }
 
     core.v[instruction.rd] = result;
@@ -4111,7 +4704,8 @@ static Types::Status ExecuteFloatingScalar(CpuState::Core& core, const Decoder::
                 return Types::Status::Ok;
             }
 
-            CpuState::UnpackNzcv(core, instruction.nzcv);
+            // O imediato tem 4 bits; o UnpackNzcv lê o formato do PSTATE, com N no bit 31.
+            CpuState::UnpackNzcv(core, static_cast<Types::U32>(instruction.nzcv) << 28);
             return Types::Status::Ok;
         }
         case Decoder::Op::FcselScalar:
@@ -4150,13 +4744,10 @@ static Types::Status ExecuteFloatingScalar(CpuState::Core& core, const Decoder::
         case Decoder::Op::UcvtfScalar:
         {
             const Types::U64 source = CpuState::ReadGpr(core, instruction.rn);
-            const Types::U64 narrowed = instruction.is64Bit ? source : Truncate(source, 32);
-            const double converted = (instruction.op == Decoder::Op::ScvtfScalar)
-                ? static_cast<double>(static_cast<Types::I64>(SignExtendBits(narrowed, instruction.is64Bit ? 64u : 32u)))
-                : static_cast<double>(narrowed);
-            const double value = __builtin_ldexp(converted, -static_cast<int>(instruction.immediate));
+            const bool isSigned = instruction.op == Decoder::Op::ScvtfScalar;
+            const Types::U64 narrowed = instruction.is64Bit ? source : (isSigned ? SignExtendBits(source, 32) : Truncate(source, 32));
 
-            result.lo = WriteFloatingLane(value, elementSize);
+            result.lo = IntegerToFloatingLane(narrowed, isSigned, static_cast<Types::U32>(instruction.immediate), elementSize);
             core.v[instruction.rd] = result;
             return Types::Status::Ok;
         }
@@ -4180,7 +4771,7 @@ static Types::Status ExecuteFloatingScalar(CpuState::Core& core, const Decoder::
         }
         case Decoder::Op::FcvtScalar:
         {
-            result.lo = WriteFloatingLane(a, instruction.index);
+            result.lo = FloatingConvertLane(rawN, elementSize, instruction.index);
             core.v[instruction.rd] = result;
             return Types::Status::Ok;
         }
@@ -4219,16 +4810,16 @@ static Types::Status ExecuteFloatingScalar(CpuState::Core& core, const Decoder::
         default: break;
     }
 
-    double value = 0.0;
-
     switch (instruction.op)
     {
-        case Decoder::Op::FsqrtScalar: value = __builtin_sqrt(a); break;
-        case Decoder::Op::FaddScalar: value = a + b; break;
-        case Decoder::Op::FsubScalar: value = a - b; break;
-        case Decoder::Op::FmulScalar: value = a * b; break;
-        case Decoder::Op::FdivScalar: value = a / b; break;
-        case Decoder::Op::FnmulScalar: value = -(a * b); break;
+        case Decoder::Op::FsqrtScalar: result.lo = FloatingSquareRootLane(rawN, elementSize); break;
+        case Decoder::Op::FaddScalar: result.lo = FloatingAddLane(rawN, rawM, elementSize); break;
+        case Decoder::Op::FsubScalar: result.lo = FloatingSubtractLane(rawN, rawM, elementSize); break;
+        case Decoder::Op::FmulScalar: result.lo = FloatingMultiplyLane(rawN, rawM, elementSize, false); break;
+        case Decoder::Op::FdivScalar: result.lo = FloatingDivideLane(rawN, rawM, elementSize); break;
+        case Decoder::Op::FnmulScalar:
+            result.lo = FloatingNegateLane(FloatingMultiplyLane(rawN, rawM, elementSize, false), elementSize);
+            break;
         case Decoder::Op::FrintNScalar:
         case Decoder::Op::FrintPScalar:
         case Decoder::Op::FrintMScalar:
@@ -4237,17 +4828,9 @@ static Types::Status ExecuteFloatingScalar(CpuState::Core& core, const Decoder::
         case Decoder::Op::FrintXScalar:
         case Decoder::Op::FrintIScalar:
         {
-            const Types::U32 mode = FloatingRoundingMode(instruction.op);
+            const bool current = instruction.op == Decoder::Op::FrintXScalar || instruction.op == Decoder::Op::FrintIScalar;
 
-            if (mode == 0) value = __builtin_nearbyint(a);
-            if (mode == 1) value = __builtin_ceil(a);
-            if (mode == 2) value = __builtin_floor(a);
-            if (mode == 3) value = __builtin_trunc(a);
-            if (mode == 4) value = __builtin_round(a);
-            if (instruction.op == Decoder::Op::FrintXScalar || instruction.op == Decoder::Op::FrintIScalar)
-            {
-                value = __builtin_nearbyint(a);
-            }
+            result.lo = FloatingRoundLane(rawN, current ? 0u : FloatingRoundingMode(instruction.op), elementSize);
             break;
         }
         case Decoder::Op::Frint32ZScalar:
@@ -4259,7 +4842,7 @@ static Types::Status ExecuteFloatingScalar(CpuState::Core& core, const Decoder::
             Types::U32 integerBits = 32;
 
             IsRoundToIntegralFitOp(instruction.op, towardZero, integerBits);
-            value = RoundToIntegralWithinRange(a, towardZero, integerBits);
+            result.lo = WriteFloatingLane(RoundToIntegralWithinRange(a, towardZero, integerBits), elementSize);
             break;
         }
         case Decoder::Op::FmaddScalar:
@@ -4267,19 +4850,17 @@ static Types::Status ExecuteFloatingScalar(CpuState::Core& core, const Decoder::
         case Decoder::Op::FnmaddScalar:
         case Decoder::Op::FnmsubScalar:
         {
-            const double addend = ReadFloatingLane(VectorLane(core.v[instruction.ra], elementSize, 0), elementSize);
-            const double product = a * b;
+            const bool negateProduct = instruction.op == Decoder::Op::FmsubScalar || instruction.op == Decoder::Op::FnmaddScalar;
+            const bool negateAddend = instruction.op == Decoder::Op::FnmaddScalar || instruction.op == Decoder::Op::FnmsubScalar;
+            const Types::U64 addend = VectorLane(core.v[instruction.ra], elementSize, 0);
 
-            if (instruction.op == Decoder::Op::FmaddScalar) value = addend + product;
-            if (instruction.op == Decoder::Op::FmsubScalar) value = addend - product;
-            if (instruction.op == Decoder::Op::FnmaddScalar) value = -addend - product;
-            if (instruction.op == Decoder::Op::FnmsubScalar) value = -addend + product;
+            result.lo = FloatingFusedLane(negateAddend ? FloatingNegateLane(addend, elementSize) : addend,
+                                          negateProduct ? FloatingNegateLane(rawN, elementSize) : rawN, rawM, elementSize);
             break;
         }
         default: return Types::Status::Unsupported;
     }
 
-    result.lo = WriteFloatingLane(value, elementSize);
     core.v[instruction.rd] = result;
 
     return Types::Status::Ok;
@@ -4492,6 +5073,8 @@ static Types::Status ExecuteSimdFpDataProcessing(CpuState::Core& core, const Dec
         case Decoder::Op::UqrshlVec:
         case Decoder::Op::SqdmulhVec:
         case Decoder::Op::SqrdmulhVec:
+        case Decoder::Op::SqrdmlahVec:
+        case Decoder::Op::SqrdmlshVec:
             ExecuteSimdIntegerThreeSame(core, instruction); return Types::Status::Ok;
 
         case Decoder::Op::FaddpVec:
@@ -4504,7 +5087,15 @@ static Types::Status ExecuteSimdFpDataProcessing(CpuState::Core& core, const Dec
         case Decoder::Op::FacgtVec:
         case Decoder::Op::FrecpsVec:
         case Decoder::Op::FrsqrtsVec:
+        case Decoder::Op::FmaxnmpVec:
+        case Decoder::Op::FminnmpVec:
             ExecuteSimdFloatingThreeSame(core, instruction); return Types::Status::Ok;
+
+        case Decoder::Op::FmlalVec:
+        case Decoder::Op::FmlslVec:
+        case Decoder::Op::FmlalElem:
+        case Decoder::Op::FmlslElem:
+            ExecuteSimdFusedWidening(core, instruction); return Types::Status::Ok;
 
         case Decoder::Op::SqabsVec:
         case Decoder::Op::SqnegVec:
@@ -4534,6 +5125,11 @@ static Types::Status ExecuteSimdFpDataProcessing(CpuState::Core& core, const Dec
         case Decoder::Op::FcvtauVec:
         case Decoder::Op::FrecpeVec:
         case Decoder::Op::FrsqrteVec:
+        case Decoder::Op::FrecpxVec:
+        case Decoder::Op::UrecpeVec:
+        case Decoder::Op::UrsqrteVec:
+        case Decoder::Op::SuqaddVec:
+        case Decoder::Op::UsqaddVec:
             ExecuteSimdTwoRegister(core, instruction); return Types::Status::Ok;
 
         case Decoder::Op::SrshrVec:
@@ -4607,10 +5203,14 @@ static Types::Status ExecuteSimdFpDataProcessing(CpuState::Core& core, const Dec
         case Decoder::Op::SqdmullElem:
         case Decoder::Op::SqdmlalElem:
         case Decoder::Op::SqdmlslElem:
+        case Decoder::Op::SqrdmlahElem:
+        case Decoder::Op::SqrdmlshElem:
             ExecuteSimdIndexedElement(core, instruction); return Types::Status::Ok;
 
         case Decoder::Op::FcvtnVec:
         case Decoder::Op::FcvtlVec:
+        case Decoder::Op::FcvtxnVec:
+        case Decoder::Op::FcvtxnScalar:
             ExecuteSimdFloatingConvert(core, instruction); return Types::Status::Ok;
 
         case Decoder::Op::Sha1c:
@@ -4636,10 +5236,7 @@ static Types::Status ExecuteSimdFpDataProcessing(CpuState::Core& core, const Dec
 
             if (instruction.op == Decoder::Op::FaddpScalar)
             {
-                const double first = ReadFloatingLane(rawFirst, elementSize);
-                const double second = ReadFloatingLane(rawSecond, elementSize);
-
-                result.lo = WriteFloatingLane(first + second, elementSize);
+                result.lo = FloatingAddLane(rawFirst, rawSecond, elementSize);
                 core.v[instruction.rd] = result;
                 return Types::Status::Ok;
             }
@@ -4921,6 +5518,8 @@ static Types::Status ExecuteLoadStore(CpuState::Core& core, const Decoder::Instr
         case Decoder::Op::Stlr:
         {
             const Types::Status status = StoreAndBreak(core, address, bytes, CpuState::ReadGpr(core, instruction.rd));
+
+            if (gParallel && instruction.release) std::atomic_thread_fence(std::memory_order_seq_cst);
             if (!Types::IsOk(status)) return TakeDataAbort(core, nextPc, address, bytes, Types::AccessType::Write, status);
 
             if (operand.hasWriteBack) CpuState::WriteGprOrSp(core, instruction.rn, operand.writeBack);
@@ -5509,6 +6108,23 @@ static Handler HandlerFor(Decoder::Op op)
         case Decoder::Op::FcvtasVec:
         case Decoder::Op::FcvtauVec:
         case Decoder::Op::FaddpScalar:
+        case Decoder::Op::FmaxnmpVec:
+        case Decoder::Op::FminnmpVec:
+        case Decoder::Op::SqrdmlahVec:
+        case Decoder::Op::SqrdmlshVec:
+        case Decoder::Op::SqrdmlahElem:
+        case Decoder::Op::SqrdmlshElem:
+        case Decoder::Op::FmlalVec:
+        case Decoder::Op::FmlslVec:
+        case Decoder::Op::FmlalElem:
+        case Decoder::Op::FmlslElem:
+        case Decoder::Op::FrecpxVec:
+        case Decoder::Op::UrecpeVec:
+        case Decoder::Op::UrsqrteVec:
+        case Decoder::Op::SuqaddVec:
+        case Decoder::Op::UsqaddVec:
+        case Decoder::Op::FcvtxnVec:
+        case Decoder::Op::FcvtxnScalar:
             return Handler::SimdFpDataProcessing;
 
         case Decoder::Op::MoviVec:
@@ -5862,9 +6478,30 @@ Types::Status Interpreter::Execute(CpuState::Core& core, const Decoder::Instruct
     return Types::Status::Ok;
 }
 
+void Interpreter::SetParallel(bool enabled)
+{
+    gParallel = enabled;
+
+    // A reservation taken before (or restored from a snapshot) has no value to compare with; the guest just retries.
+    for (Types::U32 index = 0; index < Types::NUM_CORES; ++index) gExclusive[index].valid = false;
+}
+
+bool Interpreter::Parallel()
+{
+    return gParallel;
+}
+
 Types::U64 Interpreter::SystemSequence()
 {
     return gSystemSequence;
+}
+
+bool Interpreter::ExecuteVector(CpuState::Core& core, Types::U32 raw)
+{
+    const Decoder::Instruction* instruction = Decoder::DecodeCached(raw);
+
+    return instruction != nullptr && instruction->op != Decoder::Op::Unknown
+        && Types::IsOk(ExecuteSimdFpDataProcessing(core, *instruction));
 }
 
 static Types::Status StepCore(CpuState::Core& core)
@@ -5879,36 +6516,50 @@ static Types::Status StepCore(CpuState::Core& core)
         return Types::Status::Ok;
     }
 
-    Mmu::TranslationResult translation;
-    Mmu::FaultInfo fault;
-    Types::Status status = Mmu::Translate(core, pc, Types::AccessType::Execute, translation, fault);
-
-    if (!Types::IsOk(status))
-    {
-        Exception::RaiseInstructionAbort(core, pc, FaultCodeFor(core, status));
-        return Types::Status::Ok;
-    }
-
     Types::U64 word = 0;
+    Types::U64 location = 0;
+    Types::Status status = Types::Status::Ok;
+    const Types::U8* fetched = Mmu::FetchHostFast(core, pc);
 
-    if (translation.host != nullptr)
+    if (fetched != nullptr)
     {
-        __builtin_memcpy(&word, translation.host, 4);
+        __builtin_memcpy(&word, fetched, 4);
+        location = reinterpret_cast<Types::U64>(fetched);
     }
     else
     {
-        status = ReadMemory(core, pc, 4, word);
+        Mmu::TranslationResult translation;
+        Mmu::FaultInfo fault;
+        status = Mmu::Translate(core, pc, Types::AccessType::Execute, translation, fault);
 
         if (!Types::IsOk(status))
         {
             Exception::RaiseInstructionAbort(core, pc, FaultCodeFor(core, status));
             return Types::Status::Ok;
         }
+
+        if (translation.host != nullptr)
+        {
+            __builtin_memcpy(&word, translation.host, 4);
+            location = reinterpret_cast<Types::U64>(translation.host);
+        }
+        else
+        {
+            status = ReadMemory(core, pc, 4, word);
+
+            if (!Types::IsOk(status))
+            {
+                Exception::RaiseInstructionAbort(core, pc, FaultCodeFor(core, status));
+                return Types::Status::Ok;
+            }
+
+            location = translation.physicalAddress;
+        }
     }
 
     gDecodedWord = static_cast<Types::U32>(word);
 
-    const Decoder::Instruction* instruction = Decoder::DecodeCached(gDecodedWord);
+    const Decoder::Instruction* instruction = Decoder::DecodeCachedAt(location, gDecodedWord);
 
     status = Interpreter::Execute(core, *instruction);
 
@@ -5926,6 +6577,430 @@ static Types::Status StepCore(CpuState::Core& core)
     return Types::Status::Ok;
 }
 
+// Barriers, system registers, TLB maintenance, SVC/HVC/SMC and ERET: what can change how the next fetch translates.
+static bool ChangesFetchContext(Types::U32 raw)
+{
+    const Types::U32 top = raw >> 24;
+
+    return top == 0xD5u || top == 0xD4u || (raw & 0xFFFF0000u) == 0xD69F0000u;
+}
+
+// DM2Q_TRANSLATE_STATS=1: how far translated code gets and what ends it, printed by every thread that ends.
+struct TranslateStats
+{
+    bool enabled = std::getenv("DM2Q_TRANSLATE_STATS") != nullptr;
+    Types::U64 runs = 0;
+    Types::U64 translated = 0;
+    Types::U64 interpreted = 0;
+    Types::U64 unknownTarget = 0;
+    std::map<const char*, Types::U64> stops;
+    std::map<const char*, Types::U64> single;
+    std::map<const char*, Types::U64> helped;
+
+    static void Print(const char* title, const std::map<const char*, Types::U64>& counts)
+    {
+        for (const auto& [name, count] : counts) std::printf("translate: %s %llu %s\n", title, static_cast<unsigned long long>(count), name);
+    }
+
+    ~TranslateStats()
+    {
+        if (!enabled || runs == 0) return;
+
+        std::printf("translate: %llu runs, %llu instructions translated, %llu interpreted, %llu ends without a known next block\n",
+                    static_cast<unsigned long long>(runs), static_cast<unsigned long long>(translated), static_cast<unsigned long long>(interpreted),
+                    static_cast<unsigned long long>(unknownTarget));
+        Print("stopped-at", stops);
+        Print("interpreted", single);
+        Print("helped", helped);
+    }
+
+    void NoteRun(Types::U32 done, bool stopped, Types::U32 word)
+    {
+        ++runs;
+        translated += done;
+        if (stopped) ++stops[Decoder::OpName(Decoder::DecodeCached(word)->op)];
+        else ++unknownTarget;
+    }
+
+    // Why a run that did not stop came back.
+    void NoteEnd(const Translator::Context& context, Types::U64 pc, Types::U32 done)
+    {
+        const Translator::Jump& jump = context.jumps[Translator::JumpIndex(pc)];
+
+        if (jump.pc != pc) ++stops[jump.pc == 0 ? "end: jump entry empty" : "end: jump entry taken"];
+        else if (jump.word != context.jumpWord) ++stops["end: translations changed"];
+        else if (done + 32u > context.budget) ++stops["end: budget"];
+        else if ((*context.signals & context.signalMask) != 0) ++stops["end: signal"];
+        else ++stops["end: no follow or code epoch"];
+    }
+
+    void NoteInterpreted(Types::U32 word)
+    {
+        ++interpreted;
+        ++single[Decoder::OpName(Decoder::DecodeCached(word)->op)];
+    }
+};
+
+static thread_local TranslateStats translateStats;
+
+// What translated code calls for an instruction it has no code for. Only instructions that touch nothing but registers get here.
+static Types::U32 RunRegisterOnly(CpuState::Core* core, const Decoder::Instruction* instruction, Types::U64 pc)
+{
+    if (__builtin_expect(translateStats.enabled, 0)) ++translateStats.helped[Decoder::OpName(instruction->op)];
+
+    if (instruction->op == Decoder::Op::Mrs)
+    {
+        // A read that is not allowed here is left to the interpreter, which raises the exception.
+        Types::Status status = Types::Status::Ok;
+        const Types::U64 value = SysReg::Read(*core, instruction->sysRegEncoding, status);
+
+        if (!Types::IsOk(status)) return 0;
+
+        CpuState::WriteGpr(*core, instruction->rd, value);
+
+        return 1;
+    }
+
+    Types::U64 nextPc = pc + INSTRUCTION_SIZE;
+
+    return Types::IsOk(ExecuteOp(*core, *instruction, pc, nextPc)) ? 1 : 0;
+}
+
+// SHA-256 checks every block the guest reads from its verified partitions, so its four instructions get code of their own.
+#if defined(__SSSE3__)
+static __m128i RotateRightLanes(__m128i value, int amount)
+{
+    return _mm_or_si128(_mm_srli_epi32(value, amount), _mm_slli_epi32(value, 32 - amount));
+}
+
+static Types::U32 RunSha256Schedule0(CpuState::Core* core, const Decoder::Instruction* instruction, Types::U64)
+{
+    const __m128i first = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&core->v[instruction->rd]));
+    const __m128i second = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&core->v[instruction->rn]));
+    const __m128i next = _mm_alignr_epi8(second, first, 4);
+    const __m128i sigma = _mm_xor_si128(_mm_xor_si128(RotateRightLanes(next, 7), RotateRightLanes(next, 18)), _mm_srli_epi32(next, 3));
+
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&core->v[instruction->rd]), _mm_add_epi32(first, sigma));
+
+    return 1;
+}
+
+static Types::U32 RunSha256Schedule1(CpuState::Core* core, const Decoder::Instruction* instruction, Types::U64)
+{
+    const auto sigma = [](__m128i value)
+    {
+        return _mm_xor_si128(_mm_xor_si128(RotateRightLanes(value, 17), RotateRightLanes(value, 19)), _mm_srli_epi32(value, 10));
+    };
+    const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&core->v[instruction->rd]));
+    const __m128i n = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&core->v[instruction->rn]));
+    const __m128i m = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&core->v[instruction->rm]));
+    const __m128i partial = _mm_add_epi32(d, _mm_alignr_epi8(m, n, 4));
+    // The two upper lanes need the two lower results.
+    const __m128i low = _mm_add_epi32(partial, _mm_srli_si128(sigma(m), 8));
+    const __m128i result = _mm_add_epi32(low, _mm_slli_si128(sigma(low), 8));
+
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&core->v[instruction->rd]), result);
+
+    return 1;
+}
+#endif
+
+// SHA256H and SHA256H2 are the two halves of the same four rounds, and come one after the other: the first keeps what the
+// second will ask for.
+static Types::U32 RunSha256Hash(CpuState::Core* core, const Decoder::Instruction* instruction, Types::U64)
+{
+    struct Rounds
+    {
+        Types::U32 input[12];
+        Types::U32 low[4];
+        Types::U32 high[4];
+    };
+
+    static thread_local Rounds last;
+
+    const bool second = instruction->op == Decoder::Op::Sha256h2;
+    Rounds& rounds = last;
+    Types::U32 input[12];
+
+    __builtin_memcpy(input, &core->v[second ? instruction->rn : instruction->rd], 16);
+    __builtin_memcpy(input + 4, &core->v[second ? instruction->rd : instruction->rn], 16);
+    __builtin_memcpy(input + 8, &core->v[instruction->rm], 16);
+
+    if (__builtin_memcmp(input, rounds.input, sizeof(input)) != 0)
+    {
+        Types::U32 a = input[0], b = input[1], c = input[2], d = input[3];
+        Types::U32 e = input[4], f = input[5], g = input[6], h = input[7];
+
+        for (Types::U32 index = 0; index < 4; ++index)
+        {
+            const Types::U32 total = h + (RotateRightWord(e, 6) ^ RotateRightWord(e, 11) ^ RotateRightWord(e, 25)) + ((e & f) ^ (~e & g)) + input[8 + index];
+            const Types::U32 sum = (RotateRightWord(a, 2) ^ RotateRightWord(a, 13) ^ RotateRightWord(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+
+            h = g;
+            g = f;
+            f = e;
+            e = d + total;
+            d = c;
+            c = b;
+            b = a;
+            a = total + sum;
+        }
+
+        __builtin_memcpy(rounds.input, input, sizeof(input));
+        const Types::U32 low[4] = {a, b, c, d};
+        const Types::U32 high[4] = {e, f, g, h};
+        __builtin_memcpy(rounds.low, low, 16);
+        __builtin_memcpy(rounds.high, high, 16);
+    }
+
+    __builtin_memcpy(&core->v[instruction->rd], second ? rounds.high : rounds.low, 16);
+
+    return 1;
+}
+
+Interpreter::RegisterHelper Interpreter::HelperFor(Decoder::Op op)
+{
+    if (translateStats.enabled) return RunRegisterOnly;
+
+    switch (op)
+    {
+        case Decoder::Op::Sha256h:
+        case Decoder::Op::Sha256h2: return RunSha256Hash;
+#if defined(__SSSE3__)
+        case Decoder::Op::Sha256su0: return RunSha256Schedule0;
+        case Decoder::Op::Sha256su1: return RunSha256Schedule1;
+#endif
+        default: return RunRegisterOnly;
+    }
+}
+
+struct ThreadTranslator
+{
+    Translator::Cache* cache = nullptr;
+    bool prepared = false;
+
+    ~ThreadTranslator() { Translator::Destroy(cache); }
+};
+
+static thread_local ThreadTranslator threadTranslator;
+
+// The translated blocks of this thread, or null when the core has to be interpreted now. DM2Q_NO_TRANSLATE=1 turns them off.
+static Translator::Cache* TranslatorFor(const CpuState::Core& core)
+{
+    ThreadTranslator& mine = threadTranslator;
+
+    if (!mine.prepared)
+    {
+        mine.prepared = true;
+        if (std::getenv("DM2Q_NO_TRANSLATE") == nullptr) mine.cache = Translator::Create(Interpreter::HelperFor, gParallel);
+    }
+
+    return mine.cache != nullptr && gWatchAddress == 0 && Mmu::FastAccessPlain(core.coreIndex) ? mine.cache : nullptr;
+}
+
+// Runs up to "budget" AArch64 instructions exactly as as many calls of Step would, and stops right after the first one the
+// caller has to look at: an error, an exception taken, an exit request, a system context change or a branch to itself. What
+// makes it fast is that the translated code page, the pending-interrupt words and the counters are found once, not per
+// instruction. It runs nothing (steps == 0) when the next instruction needs the ordinary path.
+Interpreter::Burst Interpreter::RunBurst(CpuState::Core& core, Types::U64 budget)
+{
+    static constexpr Types::U64 PAGE_OFFSET = Types::PAGE_SIZE - 1u;
+
+    Interpreter::Burst burst = {0, core.pc, core.pc, Types::Status::Ok};
+    const Exception::CoreSignals signals = Exception::Signals(core.coreIndex);
+    std::atomic<Types::U64>& clock = *reinterpret_cast<std::atomic<Types::U64>*>(Clock::RetiredCounterStorage());
+    const Types::U64 entries = signals.entries->load(std::memory_order_relaxed);
+    // Both interrupt lines and the attention flag at once.
+    const Types::U32* const signalWord = reinterpret_cast<const Types::U32*>(signals.pendingIrq);
+    // The translated code met an instruction that is the interpreter's.
+    bool interpretNext = false;
+    // The jump inside the page that brought it back, to be tied to the block it leads to.
+    Types::U8* linkSite = nullptr;
+    Types::U32 linkGeneration = 0;
+    Types::U64& systemSequence = gSystemSequence;
+    Types::U32& decodedWord = gDecodedWord;
+    const Decoder::Line* lines = Decoder::threadLines;
+    const Types::U64 sequence = systemSequence;
+    Types::U64 page = ~Types::U64(0);
+    Types::U64 host = 0;
+
+    if (Aarch32::Active(core.coreIndex))
+    {
+        const Interpreter::Burst run = Aarch32::RunBurst(core, budget);
+
+        // An exception takes the core out of AArch32 and changes how it translates addresses.
+        if (core.currentEl != 0) systemSequence = systemSequence + 1;
+
+        return run;
+    }
+
+    Translator::Cache* const translator = TranslatorFor(core);
+    Translator::Context context = {};
+    const Types::U64* const readCoreWord = Mmu::FastCoreWord(Types::AccessType::Read, core.coreIndex);
+    const Types::U64* const writeCoreWord = Mmu::FastCoreWord(Types::AccessType::Write, core.coreIndex);
+
+    const Types::U64* const losses = Mmu::FastLosses();
+    const bool collect = translateStats.enabled;
+
+    context.readEntries = Mmu::FastEntries(Types::AccessType::Read);
+    context.writeEntries = Mmu::FastEntries(Types::AccessType::Write);
+    context.jumps = translator != nullptr ? Translator::Jumps(*translator) : nullptr;
+    Types::U64* const executed = Mmu::FastExecuted();
+    context.signals = signalWord;
+
+    while (burst.steps < budget)
+    {
+        const Types::U64 pc = core.pc;
+
+        const Types::U32 raised = __atomic_load_n(signalWord, __ATOMIC_ACQUIRE) & Exception::SIGNAL_WORD_MASK;
+
+        if (raised != 0)
+        {
+            if (signals.attention->load(std::memory_order_acquire) != 0)
+            {
+                // The caller looks at whether the round is over.
+                Mmu::ApplyRemoteInvalidations();
+                break;
+            }
+
+            if (Exception::HasPendingInterrupt(core)) break;
+        }
+
+        if ((pc & ~PAGE_OFFSET) != page)
+        {
+            if ((pc & (INSTRUCTION_SIZE - 1)) != 0) break;
+
+            const Types::U8* fetched = Mmu::FetchHostFast(core, pc);
+
+            if (fetched == nullptr)
+            {
+                Mmu::TranslationResult translation;
+                Mmu::FaultInfo fault;
+
+                if (!Types::IsOk(Mmu::Translate(core, pc, Types::AccessType::Execute, translation, fault)) || translation.host == nullptr) break;
+
+                fetched = static_cast<const Types::U8*>(translation.host);
+            }
+
+            page = pc & ~PAGE_OFFSET;
+            host = reinterpret_cast<Types::U64>(fetched) - (pc & PAGE_OFFSET);
+        }
+        else if ((pc & (INSTRUCTION_SIZE - 1)) != 0) break;
+
+        const Types::U64 location = host + (pc & PAGE_OFFSET);
+
+        if (translator != nullptr && !interpretNext)
+        {
+            const Types::U32 inPage = static_cast<Types::U32>((Types::PAGE_SIZE - (pc & PAGE_OFFSET)) / INSTRUCTION_SIZE);
+            const Types::U8 stackSlot = core.spSel == 0 ? 0 : core.currentEl & 3u;
+            const Translator::Block* block = Translator::Find(*translator, reinterpret_cast<const Types::U32*>(location), inPage, stackSlot);
+
+            if (linkSite != nullptr)
+            {
+                if (block != nullptr) Translator::Link(*translator, linkSite, *block, linkGeneration);
+                linkSite = nullptr;
+            }
+
+            if (block != nullptr && block->count <= budget - burst.steps)
+            {
+                // A store has to break the other cores' reservations, which emitted code does not do (in a parallel round they
+                // compare values instead). While there is any, blocks run one by one and those with stores not at all.
+                const bool reserved = !gParallel && gExclusiveAny.load(std::memory_order_relaxed) != 0;
+
+                if (!reserved || !block->stores)
+                {
+                    Types::U64 state = 0;
+
+                    __builtin_memcpy(&state, &core.currentEl, sizeof(state));
+                    state &= Mmu::FAST_CONTEXT_STATE_MASK;
+                    context.readWord = state | *readCoreWord;
+                    context.writeWord = state | *writeCoreWord;
+                    // One thread runs every core when they take turns, so the core is part of it. The kernel's code is the same in
+                    // every address space.
+                    context.jumpWord = (*losses << 24) | (core.currentEl == 0 ? Types::U64(Mmu::AsidOfCoreWord(*readCoreWord)) << 8 : 0u) |
+                                       (Types::U64(core.coreIndex & 7u) << 5) | (Types::U64(stackSlot) << 3) | (Types::U64(core.currentEl & 3u) << 1) | 1u;
+                    context.budget = reserved ? block->count : static_cast<Types::U32>(budget - burst.steps);
+                    // An interrupt seen above does not concern the core as it stands, and nothing in a block changes that.
+                    context.signalMask = Exception::SIGNAL_WORD_MASK & ~raised;
+                    context.stopped = 0;
+                    context.linkSite = nullptr;
+                    // Privileged code in the lower half is the identity map of a core that starts, gone without a loss.
+                    if (core.currentEl == 0 || (pc >> 63) != 0)
+                    {
+                        Translator::Remember(*translator, *block, pc, context.jumpWord);
+                        Mmu::NoteExecuted(executed, pc);
+                    }
+
+                    const Types::U32 done = Translator::Run(*translator, *block, core, context, pc);
+
+                    interpretNext = context.stopped != 0;
+                    linkSite = context.linkSite;
+                    linkGeneration = Translator::Generation(*translator);
+
+                    if (__builtin_expect(collect, 0))
+                    {
+                        Types::U32 next = 0;
+
+                        if ((core.pc & ~PAGE_OFFSET) == page) __builtin_memcpy(&next, reinterpret_cast<const void*>(host + (core.pc & PAGE_OFFSET)), 4);
+                        translateStats.NoteRun(done, interpretNext, next);
+                        if (!interpretNext) translateStats.NoteEnd(context, core.pc, done);
+                    }
+
+                    if (done != 0)
+                    {
+                        burst.lastPc = context.lastPc;
+                        burst.steps += done;
+                        if (burst.lastPc > burst.furthestPc) burst.furthestPc = burst.lastPc;
+                        core.instructionsRetired += done;
+                        clock.store(clock.load(std::memory_order_relaxed) + done, std::memory_order_relaxed);
+
+                        if (core.pc == burst.lastPc) break;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        interpretNext = false;
+
+        Types::U32 word = 0;
+
+        __builtin_memcpy(&word, reinterpret_cast<const void*>(location), sizeof(word));
+        if (__builtin_expect(collect, 0)) translateStats.NoteInterpreted(word);
+        decodedWord = word;
+
+        const Types::U8 entryEl = core.currentEl;
+        Types::U64 nextPc = pc + INSTRUCTION_SIZE;
+        Types::Status status = ExecuteOp(core, *Decoder::DecodeAt(lines, location, word), pc, nextPc);
+
+        burst.lastPc = pc;
+        burst.steps += 1;
+        if (pc > burst.furthestPc) burst.furthestPc = pc;
+
+        if (Types::IsOk(status))
+        {
+            core.pc = nextPc;
+            core.instructionsRetired += 1;
+            clock.store(clock.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+        }
+        else if (status == Types::Status::DecodeFailed)
+        {
+            ReportUndefined(core, pc);
+            Exception::RaiseUndefined(core);
+        }
+        else burst.status = status;
+
+        if (core.currentEl != entryEl) systemSequence = systemSequence + 1;
+
+        if (!Types::IsOk(status) || core.exitRequest != Types::EXIT_NONE || systemSequence != sequence || core.pc == pc
+            || signals.entries->load(std::memory_order_relaxed) != entries) break;
+
+        if (ChangesFetchContext(word)) page = ~Types::U64(0);
+    }
+
+    return burst;
+}
+
 Types::Status Interpreter::Step(CpuState::Core& core)
 {
     const Types::U8 entryEl = core.currentEl;
@@ -5936,8 +7011,15 @@ Types::Status Interpreter::Step(CpuState::Core& core)
     return status;
 }
 
+bool Interpreter::ReservationsHeld()
+{
+    return !gParallel && gExclusiveAny.load(std::memory_order_relaxed) != 0;
+}
+
 void Interpreter::NoteStore(Types::U64 address, Types::U64 bytes)
 {
+    if (gParallel) return;
+
     if (gExclusiveAny.load(std::memory_order_acquire) == 0) return;
 
     AcquireMemoryLock();

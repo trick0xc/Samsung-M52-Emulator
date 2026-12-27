@@ -1,4 +1,5 @@
 #include "GeniI2c.hpp"
+#include "Tlmm.hpp"
 
 #include "Gic.hpp"
 #include "Irq.hpp"
@@ -6,8 +7,10 @@
 #include "Max77705.hpp"
 #include "Memory.hpp"
 #include "Mmio.hpp"
+#include "Sm5714.hpp"
 #include "Smmu.hpp"
 #include "SocMap.hpp"
+#include "SynapticsTcm.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -38,6 +41,19 @@ namespace
         return (reg * 2654435761u) % GeniI2c::SLAVE_SLOTS;
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    // Powered down, and with the calibration that every sold phone carries in its one-time memory.
+    Types::U32 AmplifierDefault(Types::U32 reg)
+    {
+        if (reg == GeniI2c::TFA9878_REG_CONTROL) return GeniI2c::TFA9878_POWER_DOWN;
+        if (reg == GeniI2c::TFA9878_REG_REVISION) return GeniI2c::TFA9878_REVISION;
+        if (reg == GeniI2c::TFA9878_REG_CALIBRATED) return GeniI2c::TFA9878_CALIBRATED;
+        if (reg == GeniI2c::TFA9878_REG_IMPEDANCE) return GeniI2c::TFA9878_IMPEDANCE_MILLIOHMS;
+
+        return 0;
+    }
+#endif
+
     Types::U32 DefaultRegister(Types::U32 part, Types::U32 reg)
     {
         if (part == static_cast<Types::U32>(GeniI2c::Part::Cs40l26a))
@@ -57,7 +73,40 @@ namespace
             return 0;
         }
 
+#if defined(DM2Q_SOC_YUPIK)
+        if (part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Usbpd))
+        {
+            if (reg == GeniI2c::SM5714_REG_JIGON) return GeniI2c::SM5714_JIGON_VALUE;
+            if (reg == GeniI2c::SM5714_REG_FACTORY) return GeniI2c::SM5714_RID_OPEN;
+            if (reg == GeniI2c::SM5714_REG_COMP) return GeniI2c::SM5714_COMP_VALUE;
+            if (reg == GeniI2c::SM5714_REG_CLK) return GeniI2c::SM5714_CLK_VALUE;
+            if (reg == GeniI2c::SM5714_REG_CC_CNTL1) return GeniI2c::SM5714_CC_CNTL1_POWER_ON;
+
+            return 0;
+        }
+
+        if (part == static_cast<Types::U32>(GeniI2c::Part::Tfa9878)) return AmplifierDefault(reg);
+        if (part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Charger)) return Sm5714::ChargerDefault(reg);
+        if (part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Muic)) return Sm5714::MuicDefault(reg);
+        if (part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Fuelgauge)) return Sm5714::FuelgaugeDefault(reg);
+#endif
+
         return 0;
+    }
+
+    // Log de cada acesso ao stub do SM5714: as primeiras 256 vezes em INFO, o resto em DEBUG.
+    Types::U32 sm5714Accesses = 0;
+
+    void LogSm5714(const char* direction, Types::U32 reg, Types::U32 value)
+    {
+        if (sm5714Accesses++ < 256)
+        {
+            LOG_INFO(Log::Category::Device, "sm5714 stub: %s reg 0x%02x = 0x%02x", direction, reg, value);
+        }
+        else
+        {
+            LOG_DEBUG(Log::Category::Device, "sm5714 stub: %s reg 0x%02x = 0x%02x", direction, reg, value);
+        }
     }
 
     bool IsPowerIc(Types::U32 part)
@@ -92,6 +141,27 @@ namespace
     {
         Types::U32 slot = 0;
 
+        if (slave.part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Fuelgauge) && reg == Sm5714::FG_SRAM_RDATA)
+        {
+            return ReadRegister(slave, Sm5714::FG_SRAM_KEY + (ReadRegister(slave, Sm5714::FG_SRAM_RADDR) & 0xFFu));
+        }
+
+#if defined(DM2Q_SOC_YUPIK)
+        if (slave.part == static_cast<Types::U32>(GeniI2c::Part::Tfa9878) &&
+            (reg == GeniI2c::TFA9878_REG_STATUS || reg == GeniI2c::TFA9878_REG_STATUS_POWER || reg == GeniI2c::TFA9878_REG_MANAGER))
+        {
+            // The clocks are taken as present whenever the amplifier is on: the I2S that brings them is not modelled.
+            const Types::U32 control = ReadRegister(slave, GeniI2c::TFA9878_REG_CONTROL);
+            const bool powered = (control & GeniI2c::TFA9878_POWER_DOWN) == 0;
+            const bool operating = powered && (control & GeniI2c::TFA9878_AMPLIFIER) != 0;
+
+            if (reg == GeniI2c::TFA9878_REG_MANAGER) return operating ? GeniI2c::TFA9878_MANAGER_OPERATING : 0;
+            if (reg == GeniI2c::TFA9878_REG_STATUS) return GeniI2c::TFA9878_STATUS_GOOD | (powered ? GeniI2c::TFA9878_STATUS_CLOCKS : 0);
+
+            return GeniI2c::TFA9878_STATUS_POWER_GOOD | (operating ? GeniI2c::TFA9878_STATUS_OPERATING : 0);
+        }
+#endif
+
         if (FindSlot(slave, reg, slot)) return slave.values[slot];
 
         return DefaultRegister(slave.part, reg);
@@ -124,9 +194,23 @@ namespace
         return false;
     }
 
+    void StoreFuelgaugeSram(GeniI2c::SlaveState& slave, Types::U32 reg, Types::U32 value)
+    {
+        if (slave.part != static_cast<Types::U32>(GeniI2c::Part::Sm5714Fuelgauge) || reg != Sm5714::FG_SRAM_WDATA) return;
+
+        const Types::U32 address = ReadRegister(slave, Sm5714::FG_SRAM_WADDR) & 0xFFu;
+
+        if (address >= Sm5714::FG_SRAM_MEASURED_END) StoreRegister(slave, Sm5714::FG_SRAM_KEY + address, value);
+    }
+
     bool IsCameraBus(Types::U32 bus)
     {
+#if defined(DM2Q_SOC_YUPIK)
+        (void)bus;
+        return false;
+#else
         return bus == GeniI2c::CAMERA_SENSOR_BUS || bus == GeniI2c::CAMERA_OIS_BUS || bus == GeniI2c::CAMERA_ACTUATOR_BUS;
+#endif
     }
 
     GeniI2c::SlaveState* LocateSlave(Types::U32 bus, Types::U32 address)
@@ -176,10 +260,15 @@ namespace
             return SlaveLayout{ 2u, 1u, 1u, 0xFFFFu, true };
         }
 
-        if (part == static_cast<Types::U32>(GeniI2c::Part::Eusb2Repeater))
+        if (part == static_cast<Types::U32>(GeniI2c::Part::Eusb2Repeater) ||
+            part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Usbpd) ||
+            part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Charger) || part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Muic))
         {
             return SlaveLayout{ 1u, 1u, 1u, 0xFFu, false };
         }
+
+        if (part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Fuelgauge)) return SlaveLayout{ 1u, 2u, 1u, 0xFFu, false };
+        if (part == static_cast<Types::U32>(GeniI2c::Part::Tfa9878)) return SlaveLayout{ 1u, 2u, 1u, 0xFFu, true };
 
         return SlaveLayout{ 4u, 4u, 4u, 0xFFFFFFFFu, true };
     }
@@ -215,6 +304,13 @@ namespace
             K250a::Write(bytes, length);
             return length;
         }
+#if defined(DM2Q_SOC_YUPIK)
+        if (slave.part == static_cast<Types::U32>(GeniI2c::Part::SynapticsTcm))
+        {
+            SynapticsTcm::Write(bytes, length);
+            return length;
+        }
+#endif
         if (IsPowerIc(slave.part)) return Max77705::Write(static_cast<Types::U8>(slave.address), bytes, length);
         const SlaveLayout layout = LayoutFor(slave.part);
 
@@ -233,7 +329,37 @@ namespace
 
         while (offset + layout.valueBytes <= length)
         {
-            StoreRegister(slave, reg, GatherValue(bytes + offset, layout.valueBytes, layout.bigEndian));
+            const Types::U32 value = GatherValue(bytes + offset, layout.valueBytes, layout.bigEndian);
+
+            if (slave.part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Usbpd)) LogSm5714("write", reg, value);
+
+#if defined(DM2Q_SOC_YUPIK)
+            if (slave.part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Usbpd) && reg == GeniI2c::SM5714_REG_SYS_CNTL &&
+                (value & GeniI2c::SM5714_SOFT_RESET) != 0)
+            {
+                // Soft reset do SM5714: volta tudo aos valores iniciais (DefaultRegister).
+                std::memset(slave.used, 0, sizeof(slave.used));
+                slave.stored = 0;
+                offset += layout.valueBytes;
+                reg = (reg + layout.registerStep) & layout.registerMask;
+                continue;
+            }
+#endif
+
+#if defined(DM2Q_SOC_YUPIK)
+            if (slave.part == static_cast<Types::U32>(GeniI2c::Part::Tfa9878) && reg == GeniI2c::TFA9878_REG_CONTROL &&
+                (value & GeniI2c::TFA9878_RESET) != 0)
+            {
+                std::memset(slave.used, 0, sizeof(slave.used));
+                slave.stored = 0;
+                offset += layout.valueBytes;
+                reg = (reg + layout.registerStep) & layout.registerMask;
+                continue;
+            }
+#endif
+
+            StoreFuelgaugeSram(slave, reg, value);
+            StoreRegister(slave, reg, value);
             offset += layout.valueBytes;
             reg = (reg + layout.registerStep) & layout.registerMask;
         }
@@ -269,6 +395,13 @@ namespace
             K250a::Read(bytes, length);
             return;
         }
+#if defined(DM2Q_SOC_YUPIK)
+        if (slave.part == static_cast<Types::U32>(GeniI2c::Part::SynapticsTcm))
+        {
+            SynapticsTcm::Read(bytes, length);
+            return;
+        }
+#endif
         if (IsPowerIc(slave.part))
         {
             Max77705::Read(static_cast<Types::U8>(slave.address), bytes, length);
@@ -281,7 +414,10 @@ namespace
 
         while (offset + layout.valueBytes <= length)
         {
-            ScatterValue(bytes + offset, layout.valueBytes, layout.bigEndian, ReadRegister(slave, reg));
+            const Types::U32 value = ReadRegister(slave, reg);
+
+            if (slave.part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Usbpd)) LogSm5714("read", reg, value);
+            ScatterValue(bytes + offset, layout.valueBytes, layout.bigEndian, value);
             offset += layout.valueBytes;
             reg = (reg + layout.registerStep) & layout.registerMask;
         }
@@ -469,6 +605,19 @@ namespace
         }
 
         GeniI2c::SlaveState* slave = LocateSlave(bus, state.activeAddress);
+
+#if defined(DM2Q_SOC_YUPIK)
+        // Camada de transporte: as primeiras 32 transações de cada barramento do M52 em INFO, com ACK ou NAK.
+        static Types::U32 transportLogged[GeniI2c::BUS_COUNT] = {};
+
+        if (transportLogged[bus] < 32)
+        {
+            ++transportLogged[bus];
+            LOG_INFO(Log::Category::Device, "geni-i2c: %s opcode %u addr 0x%02x %s%s", GeniI2c::M52_BUSES[bus].name,
+                     state.activeOpcode, state.activeAddress, slave != nullptr ? "ack" : "nak",
+                     state.dmaModeEnable != 0 ? " (se-dma)" : " (fifo)");
+        }
+#endif
 
         if (slave == nullptr)
         {
@@ -812,8 +961,41 @@ namespace
         std::memset(&state, 0, sizeof(state));
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    void SeedAmplifier()
+    {
+        GeniI2c::SlaveState& amplifier = runtime.slaves[GeniI2c::AMPLIFIER_BUS][0];
+
+        amplifier.present = 1;
+        amplifier.address = GeniI2c::TFA9878_ADDRESS;
+        amplifier.part = static_cast<Types::U32>(GeniI2c::Part::Tfa9878);
+    }
+#endif
+
     void SeedSlaves()
     {
+#if defined(DM2Q_SOC_YUPIK)
+        std::memset(runtime.slaves, 0, sizeof(runtime.slaves));
+        runtime.slaves[GeniI2c::SM5714_USBPD_BUS][0].present = 1;
+        runtime.slaves[GeniI2c::SM5714_USBPD_BUS][0].address = GeniI2c::SM5714_USBPD_ADDRESS;
+        runtime.slaves[GeniI2c::SM5714_USBPD_BUS][0].part = static_cast<Types::U32>(GeniI2c::Part::Sm5714Usbpd);
+
+        runtime.slaves[GeniI2c::SM5714_MFD_BUS][0].present = 1;
+        runtime.slaves[GeniI2c::SM5714_MFD_BUS][0].address = Sm5714::CHARGER_ADDRESS;
+        runtime.slaves[GeniI2c::SM5714_MFD_BUS][0].part = static_cast<Types::U32>(GeniI2c::Part::Sm5714Charger);
+        runtime.slaves[GeniI2c::SM5714_MFD_BUS][1].present = 1;
+        runtime.slaves[GeniI2c::SM5714_MFD_BUS][1].address = Sm5714::MUIC_ADDRESS;
+        runtime.slaves[GeniI2c::SM5714_MFD_BUS][1].part = static_cast<Types::U32>(GeniI2c::Part::Sm5714Muic);
+        runtime.slaves[GeniI2c::SM5714_MFD_BUS][2].present = 1;
+        runtime.slaves[GeniI2c::SM5714_MFD_BUS][2].address = Sm5714::FUELGAUGE_ADDRESS;
+        runtime.slaves[GeniI2c::SM5714_MFD_BUS][2].part = static_cast<Types::U32>(GeniI2c::Part::Sm5714Fuelgauge);
+
+        runtime.slaves[GeniI2c::TOUCH_BUS][0].present = 1;
+        runtime.slaves[GeniI2c::TOUCH_BUS][0].address = SynapticsTcm::ADDRESS;
+        runtime.slaves[GeniI2c::TOUCH_BUS][0].part = static_cast<Types::U32>(GeniI2c::Part::SynapticsTcm);
+
+        SeedAmplifier();
+#else
         std::memset(runtime.slaves, 0, sizeof(runtime.slaves));
         runtime.slaves[GeniI2c::SECURE_ELEMENT_BUS][0].present = 1;
         runtime.slaves[GeniI2c::SECURE_ELEMENT_BUS][0].address = 0x23;
@@ -854,10 +1036,16 @@ namespace
         runtime.slaves[GeniI2c::USB_REPEATER_BUS][0].present = 1;
         runtime.slaves[GeniI2c::USB_REPEATER_BUS][0].address = GeniI2c::EUSB2_REPEATER_ADDRESS;
         runtime.slaves[GeniI2c::USB_REPEATER_BUS][0].part = static_cast<Types::U32>(GeniI2c::Part::Eusb2Repeater);
+    #endif
     }
 
     const char* BusName(Types::U32 bus)
     {
+#if defined(DM2Q_SOC_YUPIK)
+        if (bus < GeniI2c::BUS_COUNT) return GeniI2c::M52_BUSES[bus].name;
+
+        return "geni-i2c";
+#endif
         if (bus == GeniI2c::HAPTICS_BUS) return "geni-i2c-haptics";
         if (bus == GeniI2c::CIRRUS_AMP_BUS) return "geni-i2c-amp";
 
@@ -878,6 +1066,17 @@ GeniI2c::Config GeniI2c::DefaultConfig()
 
     for (Types::U32 bus = 0; bus < GeniI2c::BUS_COUNT; ++bus) config.streamId[bus] = GeniI2c::NO_STREAM;
 
+#if defined(DM2Q_SOC_YUPIK)
+    for (Types::U32 bus = 0; bus < GeniI2c::BUS_COUNT; ++bus)
+    {
+        config.base[bus] = GeniI2c::M52_BUSES[bus].base;
+        config.interruptId[bus] = GeniI2c::M52_BUSES[bus].spi;
+    }
+
+    config.registerMmio = true;
+
+    return config;
+#else
     config.streamId[GeniI2c::SECURE_ELEMENT_BUS] = GeniI2c::QUPV3_2_STREAM_ID;
     config.streamId[GeniI2c::CAMERA_SENSOR_BUS] = GeniI2c::QUPV3_2_STREAM_ID;
     config.streamId[GeniI2c::CAMERA_OIS_BUS] = GeniI2c::QUPV3_2_STREAM_ID;
@@ -902,6 +1101,7 @@ GeniI2c::Config GeniI2c::DefaultConfig()
     config.registerMmio = true;
 
     return config;
+#endif
 }
 
 Types::Status GeniI2c::Initialise(const GeniI2c::Config& config)
@@ -953,6 +1153,22 @@ Types::Status GeniI2c::Initialise(const GeniI2c::Config& config)
     }
 
     initialised = true;
+
+#if defined(DM2Q_SOC_YUPIK)
+    sm5714Accesses = 0;
+    Tlmm::SetInputIdle(GeniI2c::SM5714_USBPD_INT_GPIO, true);
+    Tlmm::SetInputIdle(Sm5714::INTERRUPT_GPIO, true);
+
+    for (Types::U32 bus = 0; bus < GeniI2c::BUS_COUNT; ++bus)
+    {
+        LOG_INFO(Log::Category::Device, "geni-i2c: %s at 0x%llx spi %u%s", GeniI2c::M52_BUSES[bus].name,
+                 static_cast<unsigned long long>(config.base[bus]), config.interruptId[bus],
+                 bus == GeniI2c::SM5714_USBPD_BUS ? " with the minimal sm5714 pd stub at 0x33"
+                 : bus == GeniI2c::SM5714_MFD_BUS ? " with the sm5714 charger, muic and fuel gauge at 0x49, 0x25 and 0x71" : bus == GeniI2c::TOUCH_BUS ? " with the synaptics s3908 touch controller at 0x4b" : bus == GeniI2c::AMPLIFIER_BUS ? " with the tfa9878 speaker amplifier at 0x34" : ", no modelled slave (nak)");
+    }
+
+    return Types::Status::Ok;
+#endif
 
     LOG_INFO(Log::Category::Device,
              "geni-i2c: haptics se at 0x%llx irq %u with cs40l26a, amp se at 0x%llx irq %u with two cs35l43, "
@@ -1169,6 +1385,11 @@ bool GeniI2c::RestoreState(const GeniI2c::SavedState& state)
 
         UpdateInterrupt(bus);
     }
+
+#if defined(DM2Q_SOC_YUPIK)
+    // Snapshots from before the amplifier was modelled have an empty bus there.
+    if (runtime.slaves[GeniI2c::AMPLIFIER_BUS][0].present == 0) SeedAmplifier();
+#endif
 
     return true;
 }

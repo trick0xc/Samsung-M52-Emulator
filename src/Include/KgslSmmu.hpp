@@ -7,9 +7,17 @@ namespace KgslSmmu
 {
     static constexpr Types::U32 REGION_COUNT = 1u;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // A SMMU da GPU do M52 (dtb kgsl-smmu@3da0000): 0x20000 de registradores e 11 interrupções (1 global + 10 de contexto).
+    // Com o tamanho do SM8550 o driver punha os bancos de contexto fora da região mapeada e o probe desistia.
+    static constexpr Types::U32 NUMPAGENDXB = 3u;
+    static constexpr Types::U32 NUMPAGE = 1u << (NUMPAGENDXB + 1u);
+    static constexpr Types::U32 CONTEXT_BANK_COUNT = 10u;
+#else
     static constexpr Types::U32 NUMPAGENDXB = 4u;
     static constexpr Types::U32 NUMPAGE = 1u << (NUMPAGENDXB + 1u);
     static constexpr Types::U32 CONTEXT_BANK_COUNT = 25u;
+#endif
     static constexpr Types::U32 STAGE2_CONTEXT_BANK_COUNT = 0u;
 
     static constexpr Types::U64 CONTEXT_BANK_PAGE = NUMPAGE;
@@ -43,6 +51,7 @@ namespace KgslSmmu
     Types::U64 ContextBankTtbr0(Types::U32 bank);
     Types::U64 ContextBankTtbr1(Types::U32 bank);
     Types::U32 ContextBankTcr(Types::U32 bank);
+    void SetContextBankTtbr0(Types::U32 bank, Types::U64 value);
     Types::U32 ContextBankSctlr(Types::U32 bank);
 
     Smmu::Mapping TranslateStream(Types::U32 streamId, Types::U64 iova, Types::GuestPhys& physical);
@@ -52,7 +61,7 @@ namespace KgslSmmu
     Types::U64 TranslationsFaulted();
     Types::U64 TranslationsUnattached();
 
-    static constexpr Types::U64 REGISTER_WORDS = 0x40000ull / 4ull;
+    static constexpr Types::U64 REGISTER_WORDS = 2ull * NUMPAGE * 0x1000ull / 4ull; // 0x40000 no SM8550, 0x20000 no M52
 
     struct SavedState
     {

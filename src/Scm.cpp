@@ -14,9 +14,11 @@
 #include "Rkp.hpp"
 #include "Kdp.hpp"
 #include "Rsa.hpp"
+#include "SamsungTa.hpp"
 #include "VerifiedBoot.hpp"
 #include "X509.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -84,6 +86,8 @@ static constexpr Types::U32 ICE_EXT_ARGUMENT_WORDS = 3;
 
 static constexpr Types::U32 APP_NAME_CAPACITY = 64;
 static constexpr Types::U32 QSEE_APP_COUNT = 4;
+static constexpr Types::U32 SAMSUNG_LOADED_BIT = 1u << 8;
+static constexpr Types::U32 SAMSUNG_PENDING_BIT = 1u << 16;
 
 struct QseeAppEntry
 {
@@ -150,6 +154,14 @@ static QseeAppEntry gAppTable[QSEE_APP_COUNT] =
     { "gatekeeper", Scm::QSEE_GATEKEEPER_APP_ID, false }
 };
 
+// Applications with a model of their own. Each keeps its id, so a command is never answered by another application's model and
+// unloading one does not unload the keymaster.
+static QseeAppEntry gSamsungApps[SamsungTa::APP_COUNT] =
+{
+    { SamsungTa::Name(SamsungTa::App::VaultKeeper), Scm::QSEE_SAMSUNG_FIRST_APP_ID, false },
+    { SamsungTa::Name(SamsungTa::App::Proca), Scm::QSEE_SAMSUNG_FIRST_APP_ID + 1u, false }
+};
+
 static QseeAppEntry* gPendingLoad = nullptr;
 static Types::U32 gNextHandle = Scm::SMCINVOKE_FIRST_HANDLE;
 static Types::U64 gNextShmBridgeHandle = Scm::MP_FIRST_SHM_BRIDGE_HANDLE;
@@ -157,6 +169,7 @@ static Types::U64 gRandomState = RANDOM_SEED;
 static Types::U64 gCallCount = 0;
 static Types::U64 gLastFunctionId = 0;
 static Types::U32 gUnsupportedLogged = 0;
+static Types::U64 gCallArgumentInfo = 0;
 static Types::U32 gInvokeErrorsLogged = 0;
 static bool gInitialised = false;
 struct PasSinkSlot
@@ -3592,6 +3605,8 @@ static Types::I32 KeyMintUpdate(const KmIndata& request, const KmParamSet& param
     if (IsAsymmetric(operation->algorithm))
     {
         AbsorbAsymmetric(*operation, request.bin0.data, request.bin0.length);
+        response.hasInt0 = true;
+        response.int0 = request.bin0.length;
         response.hasBin0 = true;
         response.bin0Length = 0;
 
@@ -3624,6 +3639,10 @@ static Types::I32 KeyMintUpdate(const KmIndata& request, const KmParamSet& param
 
     if (result != Scm::KEYMINT_ERROR_OK) return result;
 
+    // int0 = bytes consumidos. O HAL Keymaster 4.0 do M52 (nwd_update) devolve esse campo ao Android; sem ele a camada de
+    // compatibilidade entende "consumiu zero", guarda a entrada e a manda de novo no finish.
+    response.hasInt0 = true;
+    response.int0 = request.bin0.length;
     response.hasBin0 = true;
     response.bin0Length = produced;
 
@@ -5010,6 +5029,11 @@ static QseeAppEntry* FindAppByName(const char* name)
         if (std::strcmp(gAppTable[index].name, name) == 0) return &gAppTable[index];
     }
 
+    for (QseeAppEntry& entry : gSamsungApps)
+    {
+        if (std::strcmp(entry.name, name) == 0) return &entry;
+    }
+
     return nullptr;
 }
 
@@ -5018,6 +5042,11 @@ static QseeAppEntry* FindAppById(Types::U32 appId)
     for (Types::U32 index = 0; index < QSEE_APP_COUNT; ++index)
     {
         if (gAppTable[index].appId == appId) return &gAppTable[index];
+    }
+
+    for (QseeAppEntry& entry : gSamsungApps)
+    {
+        if (entry.appId == appId) return &entry;
     }
 
     return nullptr;
@@ -5157,6 +5186,17 @@ static void ServiceIceSetKey(CpuState::Core& core, const Types::U64* arguments, 
     }
 
     if (keySize == Scm::WRAPPED_KEY_BYTES) keySize = Scm::ICE_KEY_BYTES;
+#if defined(DM2Q_SOC_YUPIK)
+    else
+    {
+        // crypto_qti_program_key entrega a chave crua com cada palavra em big-endian, a ordem dos registradores do ICE.
+        for (Types::U32 word = 0; word < keySize; word += 4)
+        {
+            std::swap(key[word], key[word + 3]);
+            std::swap(key[word + 1], key[word + 2]);
+        }
+    }
+#endif
 
     {
         std::lock_guard<std::mutex> guard(gIceMutex);
@@ -5167,7 +5207,10 @@ static void ServiceIceSetKey(CpuState::Core& core, const Types::U64* arguments, 
         std::memcpy(gIceSlots[slot].key, key, Scm::ICE_KEY_BYTES);
     }
 
-    LOG_DEBUG(Log::Category::Smc, "scm: inline crypto engine slot %u programmed with %u key bytes", slot, keySize);
+    static Types::U32 logged = 0;
+
+    LOG_AT(Log::Category::Smc, logged++ < 8u ? Log::Level::Info : Log::Level::Debug,
+           "scm: inline crypto engine slot %u programmed with %u key bytes, cipher %u, data unit %u", slot, keySize, cipher, dataUnitSize);
 
     SetResult(core, Scm::RET_SUCCESS);
 }
@@ -5332,6 +5375,13 @@ static bool CommandImplemented(Types::U32 owner, Types::U32 service, Types::U32 
     if (owner >= Scm::OWNER_TRUSTED_OS && owner <= Scm::OWNER_MAX)
     {
         if (service == Scm::TOS_SVC_APP_MGR) return AppManagerCommandImplemented(command);
+
+        if (service == Scm::TOS_SVC_LISTENER)
+        {
+            return command == Scm::TOS_LISTENER_REGISTER || command == Scm::TOS_LISTENER_DEREGISTER ||
+                   command == Scm::TOS_LISTENER_RESPONSE || command == Scm::TOS_LISTENER_RESPONSE_WHITELIST ||
+                   command == Scm::TOS_LISTENER_REGISTER_SMCINVOKE;
+        }
 
         if (service == Scm::TOS_SVC_SMCINVOKE)
         {
@@ -5514,6 +5564,248 @@ static void ServiceOem(CpuState::Core& core, Types::U32 service, Types::U32 comm
     core.exitRequest |= Types::EXIT_HALT;
 }
 
+static void ServiceListener(CpuState::Core& core, Types::U32 command, const Types::U64* arguments)
+{
+    if (command == Scm::TOS_LISTENER_REGISTER_SMCINVOKE)
+    {
+        LOG_DEBUG(Log::Category::Smc, "scm: listener registration through smcinvoke refused, the caller falls back to the legacy call");
+        SetResult(core, Scm::RET_ERROR);
+        return;
+    }
+
+    if (command == Scm::TOS_LISTENER_REGISTER)
+    {
+        core.x[1] = Scm::QSEE_RESULT_SUCCESS;
+        core.x[2] = Scm::QSEE_RESP_TYPE_LISTENER_ID;
+        core.x[3] = arguments[0];
+        LOG_DEBUG(Log::Category::Smc, "scm: listener %llu registered (shared buffer 0x%llx, %llu bytes)",
+                  static_cast<unsigned long long>(arguments[0]), static_cast<unsigned long long>(arguments[1]),
+                  static_cast<unsigned long long>(arguments[2]));
+        SetResult(core, Scm::RET_SUCCESS);
+        return;
+    }
+
+    if (command == Scm::TOS_LISTENER_DEREGISTER || command == Scm::TOS_LISTENER_RESPONSE ||
+        command == Scm::TOS_LISTENER_RESPONSE_WHITELIST)
+    {
+        core.x[1] = Scm::QSEE_RESULT_SUCCESS;
+        SetResult(core, Scm::RET_SUCCESS);
+        return;
+    }
+
+    ReportUnsupported(core, Scm::OWNER_TRUSTED_OS, Scm::TOS_SVC_LISTENER, command);
+}
+
+static bool QseeComReadDerInteger(const Types::U8* data, Types::U32 length, Types::U32& offset, Types::U32& value)
+{
+    if (offset + 2u > length || data[offset] != 0x02u) return false;
+    const Types::U32 size = data[offset + 1u];
+    if (size == 0u || size > 4u || offset + 2u + size > length) return false;
+    value = 0;
+    for (Types::U32 index = 0; index < size; ++index) value = (value << 8) | data[offset + 2u + index];
+    offset += 2u + size;
+    return true;
+}
+
+static bool QseeComSkeymasterResponse(const Types::U8* request, Types::U32 requestLength, Types::U8* response,
+                                      Types::U32 capacity, Types::U32& used, Types::U32& commandOut)
+{
+    if (requestLength < 16u || request[8] != 0x30u) return false;
+
+    Types::U64 declared = 0;
+    for (Types::U32 index = 0; index < 8u; ++index)
+    {
+        declared |= static_cast<Types::U64>(request[index]) << (index * 8u);
+    }
+    if (declared < 2u || declared > requestLength - 8u) return false;
+
+    Types::U32 offset = 9u;
+    Types::U32 sequenceBytes = request[offset++];
+    if ((sequenceBytes & 0x80u) != 0u)
+    {
+        const Types::U32 count = sequenceBytes & 0x7Fu;
+        if (count == 0u || count > 2u || offset + count > requestLength) return false;
+        sequenceBytes = 0;
+        for (Types::U32 index = 0; index < count; ++index) sequenceBytes = (sequenceBytes << 8) | request[offset++];
+    }
+    Types::U32 version = 0, keymasterVersion = 0, command = 0;
+    if (!QseeComReadDerInteger(request, requestLength, offset, version)) return false;
+    if (!QseeComReadDerInteger(request, requestLength, offset, keymasterVersion)) return false;
+    if (!QseeComReadDerInteger(request, requestLength, offset, command)) return false;
+
+    static Types::U8 reply[Scm::QSEE_SEND_DATA_MAX_BYTES];
+    if (capacity < 16u) return false;
+
+    Types::U32 encoded = 0;
+    if (!Scm::KeyMintServeRequest(request + 8, static_cast<Types::U32>(declared), reply + 8,
+                                  static_cast<Types::U32>(sizeof(reply) - 8), encoded) ||
+        encoded == 0)
+    {
+        return false;
+    }
+
+    const Types::U64 declaredReply = static_cast<Types::U64>(encoded);
+    for (Types::U32 index = 0; index < 8u; ++index)
+    {
+        reply[index] = static_cast<Types::U8>((declaredReply >> (index * 8u)) & 0xFFu);
+    }
+    if (8u + encoded > capacity) return false;
+
+    std::memcpy(response, reply, 8u + encoded);
+    used = 8u + encoded;
+    commandOut = command;
+    return true;
+}
+
+static void ServiceQseecomSendData(CpuState::Core& core, const Types::U64* arguments)
+{
+    const Types::U32 argumentCount = static_cast<Types::U32>(gCallArgumentInfo & Scm::ARGUMENT_COUNT_MASK);
+    Types::U64 extended[4] = { 0, 0, 0, 0 };
+    Types::U32 extendedCount = argumentCount > Scm::ARGUMENTS_IN_REGISTERS ? argumentCount - (Scm::ARGUMENTS_IN_REGISTERS - 1) : 0;
+    if (extendedCount > 4) extendedCount = 4;
+    if (extendedCount != 0 && core.x[5] != 0)
+    {
+        Types::U8 raw[4 * 8] = {};
+        if (Types::IsOk(Memory::ReadBlock(core.x[5], raw, static_cast<Types::U64>(extendedCount) * 8ull)))
+        {
+            for (Types::U32 i = 0; i < extendedCount; ++i)
+            {
+                Types::U64 value = 0;
+                for (Types::U32 byte = 0; byte < 8; ++byte) value |= static_cast<Types::U64>(raw[i * 8 + byte]) << (byte * 8);
+                extended[i] = value;
+            }
+        }
+    }
+
+    const Types::U32 appId = static_cast<Types::U32>(arguments[0]);
+    const Types::U64 requestAddress = arguments[1];
+    const Types::U32 requestLength = static_cast<Types::U32>(arguments[2]);
+    const Types::U64 responseAddress = extended[0];
+    const Types::U32 responseLength = static_cast<Types::U32>(extended[1]);
+
+    static Types::U8 request[Scm::QSEE_SEND_DATA_MAX_BYTES];
+    static Types::U8 response[Scm::QSEE_SEND_DATA_MAX_BYTES];
+    static Types::U32 logged = 0;
+
+    if (requestLength == 0 || requestLength > Scm::QSEE_SEND_DATA_MAX_BYTES || responseLength > Scm::QSEE_SEND_DATA_MAX_BYTES ||
+        extendedCount < 2)
+    {
+        LOG_WARN(Log::Category::Smc, "scm: trusted application call with bad sizes (app %u, request %u, response %u, argc %u)",
+                 appId, requestLength, responseLength, argumentCount);
+        core.x[1] = Scm::QSEE_RESULT_FAILURE;
+        SetResult(core, Scm::RET_SUCCESS);
+        return;
+    }
+
+    if (!Types::IsOk(Memory::ReadBlock(requestAddress, request, requestLength)))
+    {
+        LOG_WARN(Log::Category::Smc, "scm: trusted application request at 0x%llx (%u bytes) is not readable",
+                 static_cast<unsigned long long>(requestAddress), requestLength);
+        core.x[1] = Scm::QSEE_RESULT_FAILURE;
+        SetResult(core, Scm::RET_SUCCESS);
+        return;
+    }
+
+    Types::U32 requestCommand = 0;
+    for (Types::U32 byte = 0; byte < 4 && byte < requestLength; ++byte)
+        requestCommand |= static_cast<Types::U32>(request[byte]) << (byte * 8);
+
+    Types::U32 used = 0;
+    bool served = false;
+    Types::U32 skeymasterCommand = 0;
+    if (appId >= Scm::QSEE_SAMSUNG_FIRST_APP_ID && appId < Scm::QSEE_SAMSUNG_FIRST_APP_ID + SamsungTa::APP_COUNT)
+    {
+        const SamsungTa::App app = static_cast<SamsungTa::App>(appId - Scm::QSEE_SAMSUNG_FIRST_APP_ID);
+
+        served = SamsungTa::Serve(app, request, requestLength, response, responseLength, gMasterKey, sizeof(gMasterKey), used);
+
+        // The client reads the answer past the response bytes it declared, in the request buffer both sides share.
+        if (served && SamsungTa::AnswersInPlace(app) && !Types::IsOk(Memory::WriteBlock(requestAddress, request, requestLength)))
+        {
+            served = false;
+        }
+    }
+    else if (QseeComSkeymasterResponse(request, requestLength, response, responseLength, used, skeymasterCommand))
+        served = true;
+    if (!served && (appId == Scm::QSEE_KEYMINT_APP_ID || appId == Scm::QSEE_SKEYMASTER_APP_ID))
+        served = QtiKeymaster::Serve(request, requestLength, response, responseLength, used);
+
+    static Types::U32 dumped = 0;
+    if (dumped < 12u && requestLength >= 32u)
+    {
+        char dumpPath[64];
+        std::snprintf(dumpPath, sizeof(dumpPath), "run-m52/qsee-req-%u-%08x.bin", dumped, requestCommand);
+        std::FILE* file = std::fopen(dumpPath, "wb");
+        if (file != nullptr)
+        {
+            std::fwrite(request, 1, requestLength, file);
+            std::fclose(file);
+            ++dumped;
+        }
+    }
+
+    if (logged < Scm::QSEE_TA_LOG_LIMIT)
+    {
+        ++logged;
+        Types::U32 head[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (Types::U32 word = 0; word < 8u && (word + 1u) * 4u <= requestLength; ++word)
+        {
+            for (Types::U32 byte = 0; byte < 4u; ++byte)
+                head[word] |= static_cast<Types::U32>(request[word * 4u + byte]) << (byte * 8u);
+        }
+        LOG_INFO(Log::Category::Smc,
+                 "scm: qseecom app %u request hdr 0x%x len %u head %08x %08x %08x %08x %08x %08x %08x %08x", appId,
+                 requestCommand, requestLength, head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7]);
+        LOG_INFO(Log::Category::Smc,
+                 "scm: qseecom app %u req 0x%llx len %u rsp 0x%llx len %u ext %llx %llx %llx %llx argc %u dercmd 0x%x -> %s (%u bytes back)",
+                 appId, static_cast<unsigned long long>(requestAddress), requestLength,
+                 static_cast<unsigned long long>(responseAddress), responseLength,
+                 static_cast<unsigned long long>(extended[0]), static_cast<unsigned long long>(extended[1]),
+                 static_cast<unsigned long long>(extended[2]), static_cast<unsigned long long>(extended[3]), argumentCount,
+                 skeymasterCommand, served ? "served" : "not served", served ? used : 0u);
+        if (served && used >= 4u)
+        {
+            char hex[3 * 28 + 1];
+            const Types::U32 shown = used < 28u ? used : 28u;
+            for (Types::U32 index = 0; index < shown; ++index)
+                std::snprintf(hex + index * 3, 4, "%02x ", response[index]);
+            hex[shown * 3] = '\0';
+            LOG_INFO(Log::Category::Smc, "scm: qseecom response %u bytes: %s", used, hex);
+        }
+    }
+
+    if (served && used <= responseLength)
+    {
+        if (used != 0 && !Types::IsOk(Memory::WriteBlock(responseAddress, response, used)))
+        {
+            LOG_WARN(Log::Category::Smc, "scm: trusted application response at 0x%llx (%u bytes) is not writable",
+                     static_cast<unsigned long long>(responseAddress), used);
+            core.x[1] = Scm::QSEE_RESULT_FAILURE;
+            SetResult(core, Scm::RET_SUCCESS);
+            return;
+        }
+
+        if (logged <= 4u)
+        {
+            Types::U8 check[8] = {};
+            if (Types::IsOk(Memory::ReadBlock(responseAddress, check, 8)) && std::memcmp(check, response, 8) != 0)
+            {
+                LOG_WARN(Log::Category::Smc, "scm: trusted application response readback differs at 0x%llx",
+                         static_cast<unsigned long long>(responseAddress));
+            }
+        }
+
+        core.x[1] = Scm::QSEE_RESULT_SUCCESS;
+        core.x[2] = 0;
+        core.x[3] = 0;
+        SetResult(core, Scm::RET_SUCCESS);
+        return;
+    }
+
+    core.x[1] = Scm::QSEE_RESULT_FAILURE;
+    SetResult(core, Scm::RET_SUCCESS);
+}
+
 static void ServiceTrustedOs(CpuState::Core& core, Types::U32 owner, Types::U32 service, Types::U32 command,
                              const Types::U64* arguments)
 {
@@ -5529,6 +5821,12 @@ static void ServiceTrustedOs(CpuState::Core& core, Types::U32 owner, Types::U32 
         return;
     }
 
+    if (service == Scm::TOS_SVC_LISTENER)
+    {
+        ServiceListener(core, command, arguments);
+        return;
+    }
+
     if (command == Scm::TOS_SMCINVOKE_CB_RSP)
     {
         SetInvokeResult(core, Scm::OBJECT_OK);
@@ -5538,8 +5836,15 @@ static void ServiceTrustedOs(CpuState::Core& core, Types::U32 owner, Types::U32 
     ServiceSmcinvokeInvoke(core, arguments[0], arguments[1]);
 }
 
-static void ServiceTrustedApp(CpuState::Core& core, Types::U32 owner, Types::U32 appId, Types::U32 command)
+static void ServiceTrustedApp(CpuState::Core& core, Types::U32 owner, Types::U32 appId, Types::U32 command,
+                              const Types::U64* arguments)
 {
+    if (appId == 0 && (command == Scm::QSEE_SEND_DATA_COMMAND || command == Scm::QSEE_SEND_DATA_WHITELIST_COMMAND))
+    {
+        ServiceQseecomSendData(core, arguments);
+        return;
+    }
+
     LOG_WARN(Log::Category::Smc, "scm: owner 0x%x carries a call for application 0x%x command 0x%x, no application is loaded",
              owner, appId, command);
 
@@ -5572,6 +5877,8 @@ Types::Status Scm::Initialise()
     {
         gAppTable[index].loaded = false;
     }
+
+    for (QseeAppEntry& entry : gSamsungApps) entry.loaded = false;
 
     FillRandom(gSessionKey, sizeof(gSessionKey));
 
@@ -5696,7 +6003,11 @@ Types::U64 Scm::FeatureVersion(Types::U64 featureId)
 
 Types::U32 Scm::IceMapSlot(Types::U32 guestSlot)
 {
+#if defined(DM2Q_SOC_YUPIK)
+    return guestSlot; // o kernel 5.4 do M52 passa o keyslot do UFS direto; o do S23 passa o dobro (HWKM)
+#else
     return guestSlot * 2;
+#endif
 }
 
 bool Scm::ReadIceSlot(Types::U32 slot, Scm::IceKeySlot& slotOut)
@@ -5751,6 +6062,7 @@ bool Scm::Service(CpuState::Core& core)
     arguments[1] = core.x[3];
     arguments[2] = core.x[4];
     arguments[3] = core.x[5];
+    gCallArgumentInfo = core.x[1];
 
     const Types::U32 owner = Scm::OwnerOf(functionId);
     const Types::U32 service = Scm::ServiceOf(functionId);
@@ -5776,7 +6088,7 @@ bool Scm::Service(CpuState::Core& core)
 
     if (owner == Scm::OWNER_TRUSTED_APP || owner == Scm::OWNER_TRUSTED_APP_RESERVED)
     {
-        ServiceTrustedApp(core, owner, service, command);
+        ServiceTrustedApp(core, owner, service, command, arguments);
         return true;
     }
 
@@ -5827,6 +6139,13 @@ void Scm::SaveState(Scm::SavedState& saved)
         saved.appLoaded[index] = gAppTable[index].loaded ? 1u : 0u;
 
         if (gPendingLoad == &gAppTable[index]) saved.pendingLoadIndex = index;
+    }
+
+    // The Samsung applications share the first word (1 loaded bit and 1 pending bit each) so that the layout stays the same.
+    for (Types::U32 index = 0; index < SamsungTa::APP_COUNT; ++index)
+    {
+        if (gSamsungApps[index].loaded) saved.appLoaded[0] |= SAMSUNG_LOADED_BIT << index;
+        if (gPendingLoad == &gSamsungApps[index]) saved.appLoaded[0] |= SAMSUNG_PENDING_BIT << index;
     }
 
     for (Types::U32 index = 0; index < Scm::ICE_MAX_SLOTS; ++index)
@@ -5926,9 +6245,16 @@ bool Scm::RestoreState(const Scm::SavedState& saved)
 
     for (Types::U32 index = 0; index < QSEE_APP_COUNT; ++index)
     {
-        gAppTable[index].loaded = saved.appLoaded[index] != 0;
+        gAppTable[index].loaded = (saved.appLoaded[index] & (SAMSUNG_LOADED_BIT - 1u)) != 0;
 
         if (saved.pendingLoadIndex == index) gPendingLoad = &gAppTable[index];
+    }
+
+    for (Types::U32 index = 0; index < SamsungTa::APP_COUNT; ++index)
+    {
+        gSamsungApps[index].loaded = (saved.appLoaded[0] & (SAMSUNG_LOADED_BIT << index)) != 0;
+
+        if ((saved.appLoaded[0] & (SAMSUNG_PENDING_BIT << index)) != 0) gPendingLoad = &gSamsungApps[index];
     }
 
     std::unique_lock<std::mutex> iceGuard(gIceMutex);

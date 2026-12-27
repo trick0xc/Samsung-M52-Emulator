@@ -3,6 +3,7 @@
 #include "Types.hpp"
 #include "CpuState.hpp"
 #include "SysReg.hpp"
+#include "SocMap.hpp"
 
 namespace Gic
 {
@@ -35,9 +36,11 @@ namespace Gic
     static constexpr Types::U64 GITS_TRANSLATE_OFFSET = 0x10000;
     static constexpr Types::U64 GITS_TRANSLATER_OFFSET = 0x10040;
 
-    static constexpr Types::GuestPhys SM8550_GICD_BASE = 0x17100000;
-    static constexpr Types::GuestPhys SM8550_GICR_BASE = 0x17180000;
-    static constexpr Types::GuestPhys SM8550_GITS_BASE = 0x17140000;
+    // The board's GIC frames (SocMap, per DM2Q_SOC).
+    static constexpr Types::GuestPhys GICD_BASE = SocMap::GICD_BASE;
+    static constexpr Types::GuestPhys GICR_BASE = SocMap::GICR_BASE;
+    static constexpr Types::GuestPhys GITS_BASE = SocMap::GIC_ITS_BASE;
+    static constexpr bool ITS_PRESENT = SocMap::GIC_ITS_PRESENT;
 
     static constexpr Types::U32 ITS_DEVICE_SLOTS = 256;
     static constexpr Types::U32 ITS_COLLECTION_SLOTS = 64;
@@ -86,6 +89,9 @@ namespace Gic
 
     bool IrqAsserted(Types::U32 coreIndex);
     bool FiqAsserted(Types::U32 coreIndex);
+    // The redistributor's wake request to the power controller: what ends a PSCI CPU_SUSPEND. Before it the kernel turns the
+    // CPU interface off (ICC_IGRPEN1_EL1 = 0, GICR_WAKER.ProcessorSleep), so nothing is asserted to the core itself.
+    bool WakeRequested(Types::U32 coreIndex);
 
     bool HandlesSystemRegister(Types::U32 packedEncoding);
     Types::U64 ReadSystemRegister(CpuState::Core& core, Types::U32 packedEncoding, Types::Status& status);

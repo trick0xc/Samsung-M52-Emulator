@@ -56,6 +56,7 @@ namespace GpuState
         Types::U32 mask;
         bool half;
         bool bindless;
+        bool modulated;
         Types::U32 textureIndex;
         Types::U32 samplerIndex;
         Types::U32 command;
@@ -86,6 +87,9 @@ namespace GpuState
         Types::U32 interpMode[GpuDraw::MAX_LOCATIONS];
         Prefetch prefetches[GpuDraw::MAX_PREFETCHES];
         Types::U32 prefetchCount;
+        // Constant vec4 the hardware outputs as the colour by itself, or multiplies a prefetched texel by; CONST_SLOT_NONE if none.
+        Types::U32 constColorSlot;
+        Types::U32 modulateSlot;
         Types::U32 targetCount;
         bool fragmentDisabled;
         float blendConstant[4];
@@ -137,6 +141,8 @@ namespace GpuState
         Types::U32 blend;
         Types::U32 outputRegid;
         bool outputHalf;
+        Types::U32 secondRegid;
+        bool secondHalf;
         Types::I32 offsetX;
         Types::I32 offsetY;
         Types::U32 samples;

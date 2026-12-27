@@ -60,7 +60,8 @@ namespace
         slave.haveIndex = false;
     }
 
-    bool AddSlave(Bus& bus, Types::U8 address)
+    // O perfil yupik não põe escravo nenhum no barramento (os sensores de aperto não são modelados).
+    [[maybe_unused]] bool AddSlave(Bus& bus, Types::U8 address)
     {
         if (bus.slaveCount >= I2c::MAX_SLAVES) return false;
 
@@ -313,6 +314,10 @@ Types::Status I2c::Initialise(const I2c::Config& config)
         ResetBusLines(bus);
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    buses[I2c::I2C17_BUS].sdaPin = I2c::I2C17_SDA_PIN;
+    buses[I2c::I2C17_BUS].sclPin = I2c::I2C17_SCL_PIN;
+#else
     buses[I2c::I2C50_BUS].sdaPin = I2c::I2C50_SDA_PIN;
     buses[I2c::I2C50_BUS].sclPin = I2c::I2C50_SCL_PIN;
 
@@ -321,6 +326,7 @@ Types::Status I2c::Initialise(const I2c::Config& config)
 
     if (!AddSlave(buses[I2c::I2C50_BUS], I2c::S2DOS05_ADDRESS)) return Types::Status::OutOfMemory;
     if (!AddSlave(buses[I2c::I2C51_BUS], I2c::S2MPB02_ADDRESS)) return Types::Status::OutOfMemory;
+#endif
 
     initialised = true;
 
@@ -342,9 +348,14 @@ Types::Status I2c::Initialise(const I2c::Config& config)
         }
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    LOG_INFO(Log::Category::Device, "i2c: bit-bang bus on gpio %u/%u (pulled up, no modelled slave: the grip sensors NACK)",
+             I2c::I2C17_SDA_PIN, I2c::I2C17_SCL_PIN);
+#else
     LOG_INFO(Log::Category::Device, "i2c: bit-bang bus on gpio %u/%u slave 0x%02x, gpio %u/%u slave 0x%02x",
              I2c::I2C50_SDA_PIN, I2c::I2C50_SCL_PIN, I2c::S2DOS05_ADDRESS, I2c::I2C51_SDA_PIN, I2c::I2C51_SCL_PIN,
              I2c::S2MPB02_ADDRESS);
+#endif
 
     return Types::Status::Ok;
 }

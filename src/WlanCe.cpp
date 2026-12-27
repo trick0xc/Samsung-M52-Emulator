@@ -1,7 +1,7 @@
 #include "WlanCe.hpp"
 
 #include "Log.hpp"
-#include "Memory.hpp"
+#include "WlanBus.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -91,7 +91,7 @@ namespace
 
         if (address == 0) return;
 
-        Memory::WriteBlock(address, &value, sizeof(value));
+        WlanBus::Write(address, &value, sizeof(value));
     }
 
     void Raise(Types::U32 ce, Types::U32 r0)
@@ -120,7 +120,7 @@ namespace
         {
             Types::U32 descriptor[SRC_ENTRY_DWORDS] = {};
 
-            Memory::ReadBlock(base + Types::U64(tail) * 4, descriptor, sizeof(descriptor));
+            WlanBus::Read(base + Types::U64(tail) * 4, descriptor, sizeof(descriptor));
             tail = (tail + SRC_ENTRY_DWORDS) % size;
             consumed = true;
 
@@ -138,7 +138,7 @@ namespace
 
             engine.gather.resize(start + bytes);
 
-            if (bytes) Memory::ReadBlock(buffer, engine.gather.data() + start, bytes);
+            if (bytes) WlanBus::Read(buffer, engine.gather.data() + start, bytes);
 
             if (descriptor[1] & GATHER_BIT) continue;
 
@@ -187,7 +187,7 @@ namespace
         if ((statusHead + STATUS_ENTRY_DWORDS) % statusSize == statusTail) return false;
 
         Types::U32 descriptor[DST_ENTRY_DWORDS] = {};
-        Memory::ReadBlock(dstBase + Types::U64(dstTail) * 4, descriptor, sizeof(descriptor));
+        WlanBus::Read(dstBase + Types::U64(dstTail) * 4, descriptor, sizeof(descriptor));
 
         const Types::U64 buffer = Types::U64(descriptor[0]) | (Types::U64(descriptor[1] & 0xFF) << 32);
         Types::U32 limit = Register(ce, DST_CTRL) & 0xFFFF;
@@ -202,7 +202,7 @@ namespace
             bytes = limit;
         }
 
-        Memory::WriteBlock(buffer, message.bytes.data(), bytes);
+        WlanBus::Write(buffer, message.bytes.data(), bytes);
 
         if (gState->trace)
         {
@@ -215,7 +215,7 @@ namespace
         Publish(ce, DST_R0 + SRC_POINTER_ADDR, dstTail);
 
         const Types::U32 status[STATUS_ENTRY_DWORDS] = { bytes << 16, message.metadata & 0xFFFF, 0, 0 };
-        Memory::WriteBlock(statusBase + Types::U64(statusHead) * 4, status, sizeof(status));
+        WlanBus::Write(statusBase + Types::U64(statusHead) * 4, status, sizeof(status));
         statusHead = (statusHead + STATUS_ENTRY_DWORDS) % statusSize;
         Register(ce, STATUS_HP) = statusHead;
         Publish(ce, STATUS_R0 + DST_POINTER_ADDR, statusHead);
@@ -339,12 +339,12 @@ void WlanCe::Service()
 
         Types::U32 descriptor[SRC_ENTRY_DWORDS] = {};
         const Types::U32 tail = Register(ce, SRC_TP);
-        Memory::ReadBlock(base + Types::U64(tail) * 4, descriptor, sizeof(descriptor));
+        WlanBus::Read(base + Types::U64(tail) * 4, descriptor, sizeof(descriptor));
 
         if (++gState->engines[ce].scanTicks % 1000 == 0)
         {
             std::vector<Types::U32> ring(size, 0);
-            Memory::ReadBlock(base, ring.data(), Types::U64(size) * 4);
+            WlanBus::Read(base, ring.data(), Types::U64(size) * 4);
 
             Types::U32 used = 0;
             Types::U32 first = size;

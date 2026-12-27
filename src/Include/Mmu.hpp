@@ -79,7 +79,53 @@ namespace Mmu
 
     void SetValidatedCaching(bool enabled);
     bool ValidatedCaching();
+    // For translated code, which does the lookup of the fast path itself: an entry answers for a page when its context is the
+    // core's state word masked with FAST_CONTEXT_STATE_MASK, joined with the core word. Only while FastAccessPlain holds: no
+    // alignment checking, and tags that StripTag alone settles. The addresses last as long as the thread.
+    bool FastAccessPlain(Types::U32 coreIndex);
+    const FastEntry* FastEntries(Types::AccessType accessType);
+    const Types::U64* FastCoreWord(Types::AccessType accessType, Types::U32 coreIndex);
+    // Moves whenever a translation for execution that this thread has cached may have ceased to hold: whole address spaces, or a
+    // page noted in FastExecuted since the last move. Another process taking the core is no loss, because its translations
+    // carry another ASID: whoever remembers code by its address has to keep the ASID with it.
+    const Types::U64* FastLosses();
+    static constexpr Types::U32 EXECUTED_WORDS = 256;
+    Types::U64* FastExecuted();
+
+    inline void NoteExecuted(Types::U64* executed, Types::GuestVirt address)
+    {
+        const Types::U64 page = address >> Types::PAGE_SHIFT;
+        const Types::U32 bit = static_cast<Types::U32>(page ^ (page >> 14)) & (EXECUTED_WORDS * 64u - 1u);
+
+        executed[bit / 64u] |= Types::U64(1) << (bit % 64u);
+    }
+
+    inline Types::U16 AsidOfCoreWord(Types::U64 coreWord) { return static_cast<Types::U16>(coreWord >> 8); }
+
     void SetThreadDeviceLock(std::mutex* deviceLock);
+    std::mutex* ThreadDeviceLock();
+
+    // Guest cores on several host threads: each thread caches the translations of the one core it runs, so broadcast TLB
+    // maintenance is posted to the others and the DSB that follows waits until every running core has applied it.
+    void PrepareCoreThread(Types::U32 coreIndex, std::mutex* deviceLock);
+    void BeginSlice();
+    void EndSlice();
+    void BroadcastInvalidation(Types::U32 crm, Types::U32 op2, Types::U64 operand);
+    void WaitForInvalidations();
+    void ApplyRemoteInvalidations();
+
+    // Host time all the cores together have spent waiting for the device lock.
+    Types::U64 DeviceWaitNanos();
+
+    // Holds the device lock of this thread, when it has one. Nests.
+    class DeviceGuard
+    {
+    public:
+        DeviceGuard();
+        ~DeviceGuard();
+        DeviceGuard(const DeviceGuard&) = delete;
+        DeviceGuard& operator=(const DeviceGuard&) = delete;
+    };
     bool ThreadAccessSecure();
     void PrepareThread();
 
@@ -88,6 +134,11 @@ namespace Mmu
     void SetContext(Types::U32 coreIndex, const Context& context);
     const Context& GetContext(Types::U32 coreIndex);
 
+    // The host bytes of an instruction fetch at address when the fetch memo already holds its page for this core's
+    // current context (same page, generation, ASID, EL and state; host-backed and executable), else nullptr: the caller
+    // then takes Translate(), which checks permissions, raises faults and refills the memo. Small so that the per
+    // instruction fetch does not build a TranslationResult.
+    const Types::U8* FetchHostFast(CpuState::Core& core, Types::GuestVirt address);
     Types::Status Translate(CpuState::Core& core, Types::GuestVirt address, Types::AccessType accessType,
         TranslationResult& result, FaultInfo& fault);
     Types::Status TranslateCoherent(CpuState::Core& core, Types::GuestVirt address, Types::AccessType accessType,
