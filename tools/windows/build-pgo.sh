@@ -1,7 +1,8 @@
 #!/bin/bash
 # Profile-guided build of the M52 (yupik) emulator: instrument, train on the M52 kernel boot, rebuild with the profile.
 # Run from the MSYS2 UCRT64 shell at the repository root:
-#   MSYSTEM=UCRT64 /d/msys64/usr/bin/bash.exe -lc "cd /c/.../Samsung-Phone-Emulator-main && bash tools/windows/build-pgo.sh"
+#   bash tools/windows/build-pgo.sh
+# PGO_INPUTS is the folder tools/build-firmware.py made from the M52 firmware, PGO_DIR the build folder.
 #
 # Measured on 2026-12-19 (fixed 1.5e9-instruction M52 boot, same guest nanoseconds in every build): original 149.7 s,
 # LTO + native 93.3 s, this PGO build 80.0 s (1.87x). PGO together with LTO builds but the exe crashes at start (a host
@@ -11,10 +12,10 @@ set -euo pipefail
 
 DIR=${PGO_DIR:-build-windows-yupik-pgo}
 INSTRUCTIONS=${PGO_TRAIN_INSTRUCTIONS:-1500000000}
-INPUTS=boot-inputs/M526B
+INPUTS=${PGO_INPUTS:-boot-inputs/M52}
 JOBS=${PGO_JOBS:-$(nproc)}
 
-for file in Image live.dtb ramdisk.cpio cmdline; do
+for file in Image dtb-m52.dtb ramdisk.cpio cmdline; do
     [ -f "$INPUTS/$file" ] || { echo "build-pgo: missing $INPUTS/$file (the M52 boot inputs train the profile)"; exit 1; }
 done
 
@@ -25,7 +26,7 @@ configure() {
 
 boot() {
     MSYS_NO_PATHCONV=1 "./$DIR/dm2q-emu.exe" --backend interpreter --display headless --samsung-rkp --arm32 --cores 8 \
-        --kernel "$INPUTS/Image" --dtb "$INPUTS/live.dtb" --initrd "$INPUTS/ramdisk.cpio" \
+        --kernel "$INPUTS/Image" --dtb "$INPUTS/dtb-m52.dtb" --initrd "$INPUTS/ramdisk.cpio" \
         --append "$(cat "$INPUTS/cmdline") initcall_debug" --keybox tools/macos/aosp-keybox.xml --log error --max "$1"
 }
 
@@ -40,7 +41,7 @@ boot "$INSTRUCTIONS" | grep -E '^(retired|guest|reason)'
 # Optional second workload, eight cores running user code: PGO_TRAIN_SNAPSHOT (with PGO_TRAIN_INITRD and PGO_TRAIN_DISK).
 if [ -n "${PGO_TRAIN_SNAPSHOT:-}" ]; then
     MSYS_NO_PATHCONV=1 "./$DIR/dm2q-emu.exe" --backend interpreter --display headless --samsung-rkp --arm32 --cores 8 --ram "${PGO_TRAIN_RAM:-4G}" \
-        --kernel "$INPUTS/Image" --dtb "$INPUTS/live.dtb" --initrd "$PGO_TRAIN_INITRD" --append "$(cat "$INPUTS/cmdline")" \
+        --kernel "$INPUTS/Image" --dtb "$INPUTS/dtb-m52.dtb" --initrd "$PGO_TRAIN_INITRD" --append "$(cat "$INPUTS/cmdline")" \
         --keybox tools/macos/aosp-keybox.xml --disk "$PGO_TRAIN_DISK" --disk-read-only --snapshot-load "$PGO_TRAIN_SNAPSHOT" \
         --snapshot-ignore-disk --log error --max "${PGO_TRAIN_SNAPSHOT_INSTRUCTIONS:-900000000}" | grep -E '^(retired|guest|reason)'
 fi

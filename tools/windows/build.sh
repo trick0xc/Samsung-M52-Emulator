@@ -1,5 +1,7 @@
 #!/bin/sh
-# Builds build-windows/dm2q-emu.exe. Run it from an MSYS2 UCRT64 shell after
+# Builds build-windows/dm2q-emu.exe (Galaxy S23+). For the Galaxy M52 5G:
+#   DM2Q_BUILD_DIR=build-windows-m52 sh tools/windows/build.sh -DDM2Q_SOC=yupik
+# Run it from an MSYS2 UCRT64 shell after
 #   pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 # Extra arguments go to cmake, e.g. -DDM2Q_NATIVE_CPU=OFF for an .exe that runs on any x86-64 CPU.
 set -eu
@@ -18,5 +20,6 @@ for tool in cmake ninja c++; do
         exit 1
     fi
 done
-cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release "$@"
-cmake --build build-windows --parallel "${NUMBER_OF_PROCESSORS:-4}"
+dir=${DM2Q_BUILD_DIR:-build-windows}
+cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release "$@"
+cmake --build "$dir" --parallel "${NUMBER_OF_PROCESSORS:-4}"

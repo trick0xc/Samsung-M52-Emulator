@@ -12,9 +12,17 @@ phone's GPT stretches to the end of LUN 1 and 2 (3540 KiB, not the PIT's 256 KiB
 order, name and size. Partitions without a file in the firmware (efs, modemst, param,
 metadata...) stay zero: the phone makes them itself.
 
-Usage: python -I tools/m52/build-disk.py FIRMWARE_DIR OUTPUT_DISK [--work DIR] [--keep-work] [--skip-md5]
+USERDATA gets an empty F2FS, what the phone has after a factory reset, and not the firmware's userdata.img: that one
+holds 1.6 GB of preloaded apps, which vold would encrypt in place on the first boot. A zeroed USERDATA does not work
+either, because the M52's fstab does not mark it formattable and the phone goes to recovery. --stock-userdata keeps
+the firmware's.
+
+tools/build-firmware.py runs this for M52 firmware, together with the boot inputs (tools/m52/build-boot.py).
+
+Usage: python -I tools/m52/build-disk.py FIRMWARE_DIR OUTPUT_DISK [--work DIR] [--keep-work] [--skip-md5] [--stock-userdata]
 """
 import argparse
+import base64
 import hashlib
 import importlib.util
 import json
@@ -47,6 +55,27 @@ DEVICE_SIZES_KIB = {
 }
 
 ARCHIVES = ("BL_", "AP_", "CP_", "CSC_")
+USERDATA_IMAGE = "userdata.img"
+
+# The 24 blocks (u32 block number, 4096 bytes each; zlib, base64) that the firmware's own make_f2fs writes to the M52's
+# USERDATA with the options its recovery uses: -g android -O project_quota,extra_attr -O casefold -C utf8
+# -O compression,extra_attr. Everything else it leaves zero. Valid only for a partition of exactly this size.
+EMPTY_USERDATA_BYTES = 114680639488
+EMPTY_USERDATA = (
+    "eNrt3c9rHFUAB/A3O7vRYqkRiujJCgVB2mDTJilCqVovHsSDCO2pbJLtdvNr12yatD3Vgwev3qrgQbyIgie96lUMHko9ePIPEFEEvSit82ZmzRIi"
+    "tE2o7c7nAy9vfuVl83Y3zPvum0kIQJWNH/rj9yQcCPvL9Vjvy0pSluivmc/yxS9vhvDBDyHUsuV6VtayslhuzzfGMpaVA1n5MyubSUjLduKu/q83"
+    "fpq7+NLH7330/ddvff7p+3ofqutwVpZ7xfLGclF320W9UG5vrnfyevnEelkXO5YXy/VuUW+0ZvMWNpqD45p5fbxdHN/tXerH+sJScy7W7c6FfHtv"
+    "pfiB/fX2oJ38Gxaaq/n6fGs2rzv9bl63rxaP63JZX+2vFe3Ml+1dyZsPa2uDutjeutwqfp/eYl7PrayV24t2u/Oty7FeL+vyx4X52dF/HUxNnJiY"
+    "PH786Nvtxc7RyZljLxybPnnyaHP29anJ6VfOnn1z5sy5Vyf9/iPr+gl/C7lL8QS0UZ5vJkklu+DC0qX+xfPt1e6l3qmp6enpI52Vpc5Ka271Sm/t"
+    "yFx3ubfa6vfPL3Xb5/udq61TUzu1kXglgQxABgDIAGQAxsB+fxkAMoBKZADxxPzZM+XyyU/yjnysXH0jW7ue7f/i5lZeEM/jb++gvq3ZeN5/biGE"
+    "I1M7H//ItuPfTcqnsnxqY4nHXIslG0/8/biXPAAAANyrr54//WFSi+PtdDBsjx/b1QcRS5KtxJgl/1LLVuIgPf+Sbpo/MBLGijxt/2971F7+shjf"
+    "q0cXA6dwcK9aS/NY6dYetRYDrlDfq8cWo7Lw6H196tPwb5Y6qMq3e/GGD+X7vXyReMMDAMBIqNW2jwYaw6NDAAAA4OGXf7KX1nQEAAAAVCEDqMsA"
+    "AAAAoBIZQMM9AQEAACBU4Z6At9IiA4jLegQAAID74dZt/hfpzp/TAwAAjDKjcCppeBK/awEAAABgJB27+eRrDRkAAAAAVCIDCAfCttsE5jFAbbAQ"
+    "x/JhMykG5UlcaMTdm+WQPd1M9CMAAAA8FLJB/C8vh0OD1fxfBY4PLWe++/nb5k512OkfDfCfDt/JQTf0IgAAALuTlmV4rB4/1o/l2jtbGUC+76mt"
+    "77mbDGBgXHffcwaQZBlATQ4AAABA2N2t/+rbMoA4o78mA3igMoA0G//XZQAAAADsQqMswxlAvJg/lQE8UBlAIxv/j8kAAAAA2IWxsgxnAPV4Q79s"
+    "vJmGO7mSICnuD5DmNwqo6VEAgC0Tg3pCXwDw4IrXnz/xzDc/xlzg2ov78hKG8oKGLoKRJtCDUOl7BQGhstcJAxU9/88yAON8ILnX/S7+AQCAh0a8"
+    "B91zT5sHAME8AMA8ACCYBwCM+PvfPAAgmAcAAABVEO9Df/C0eQAQzAMAgnkAQDAPABhpY+YBAME8AAAAqIJ/ABDTXBE="
+)
 
 
 def verify_md5(archive):
@@ -109,6 +138,16 @@ def read_pit_luns(path):
     if lun_entries: BF.fail("pit entries after the last SGPT: %s" % [e["name"] for e in lun_entries])
 
     return entries
+
+
+def write_empty_userdata(disk, partition):
+    if partition["size"] != EMPTY_USERDATA_BYTES: BF.fail("userdata is not the M52's size, cannot format it")
+
+    records = zlib.decompress(base64.b64decode(EMPTY_USERDATA))
+
+    for offset in range(0, len(records), 4 + BLOCK):
+        disk.seek(partition["start"] + struct.unpack_from("<I", records, offset)[0] * BLOCK)
+        disk.write(records[offset + 4:offset + 4 + BLOCK])
 
 
 def plan(entries, image_dir):
@@ -175,11 +214,59 @@ def build_disk(disk_path, layout, total_blocks, image_dir):
         disk.write(BF.gpt_header(total_blocks - 1, 1, backup_entries, total_blocks, entries_crc))
 
         for partition in layout:
+            if partition["name"] == "userdata" and not partition["source"]:
+                BF.step("formatting userdata (empty F2FS)")
+                write_empty_userdata(disk, partition)
             if not partition["source"]: continue
             BF.step("writing %s into %s (lun %d)" % (partition["source"], partition["name"], partition["lun"]))
             BF.write_payload(disk, partition["start"], os.path.join(image_dir, partition["source"]))
 
     os.replace(temporary, disk_path)
+
+
+def extract(firmware, work, skip_md5=False, stock_userdata=False):
+    """Unpacks the archives of the firmware folder into work/images. Returns the image folder, the .pit and what came
+    from where. A second run with the same work folder reuses what is there."""
+    image_dir = os.path.join(work, "images")
+    os.makedirs(image_dir, exist_ok=True)
+    pit_path = None
+    records = []
+
+    for prefix in ARCHIVES:
+        archive = BF.find_archive(firmware, prefix)
+        verified = os.path.join(work, os.path.basename(archive) + ".verified")
+
+        if not skip_md5 and not os.path.exists(verified):
+            BF.step("checking md5 of " + os.path.basename(archive))
+            verify_md5(archive)
+            open(verified, "w").close()
+
+        for member in BF.list_members(archive):
+            if not stock_userdata and member in (USERDATA_IMAGE, USERDATA_IMAGE + ".lz4"): continue
+
+            output_name = BF.extract_member(archive, member, image_dir)
+            records.append({"archive": os.path.basename(archive), "member": member, "file": output_name})
+            if output_name.endswith(".pit"): pit_path = os.path.join(image_dir, output_name)
+
+    if not pit_path: BF.fail("no .pit in the CSC archive")
+
+    return image_dir, pit_path, records
+
+
+def make_disk(disk_path, image_dir, pit_path, records, stock_userdata=False):
+    layout, total_blocks = plan(read_pit_luns(pit_path), image_dir)
+
+    if not stock_userdata:
+        for partition in layout:
+            if partition["name"] == "userdata": partition["source"] = None
+
+    build_disk(disk_path, layout, total_blocks, image_dir)
+
+    with open(disk_path + ".layout.json", "w") as handle:
+        json.dump({"pit": os.path.basename(pit_path), "blocks": total_blocks, "partitions": layout,
+                   "extracted": records}, handle, indent=2)
+
+    BF.step("disk: %s (%d partitions in %d luns)" % (disk_path, len(layout), len({p["lun"] for p in layout})))
 
 
 def main():
@@ -189,39 +276,13 @@ def main():
     parser.add_argument("--work", help="scratch directory (default: <firmware>/work-m52-disk)")
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--skip-md5", action="store_true", help="do not check the tar md5 trailers")
+    parser.add_argument("--stock-userdata", action="store_true", help="keep the firmware's userdata.img (preloaded apps)")
     arguments = parser.parse_args()
 
     work = arguments.work or os.path.join(os.path.abspath(arguments.firmware), "work-m52-disk")
-    image_dir = os.path.join(work, "images")
-    os.makedirs(image_dir, exist_ok=True)
-
-    pit_path = None
-    records = []
-
-    for prefix in ARCHIVES:
-        archive = BF.find_archive(arguments.firmware, prefix)
-        if not arguments.skip_md5 and not os.path.exists(os.path.join(work, os.path.basename(archive) + ".verified")):
-            BF.step("checking md5 of " + os.path.basename(archive))
-            verify_md5(archive)
-            open(os.path.join(work, os.path.basename(archive) + ".verified"), "w").close()
-
-        for member in BF.list_members(archive):
-            output_name = BF.extract_member(archive, member, image_dir)
-            records.append({"archive": os.path.basename(archive), "member": member, "file": output_name})
-            if output_name.endswith(".pit"): pit_path = os.path.join(image_dir, output_name)
-
-    if not pit_path: BF.fail("no .pit in the CSC archive")
-
-    entries = read_pit_luns(pit_path)
-    layout, total_blocks = plan(entries, image_dir)
-    build_disk(arguments.disk, layout, total_blocks, image_dir)
-
-    with open(arguments.disk + ".layout.json", "w") as handle:
-        json.dump({"pit": os.path.basename(pit_path), "blocks": total_blocks, "partitions": layout,
-                   "extracted": records}, handle, indent=2)
-
+    image_dir, pit_path, records = extract(arguments.firmware, work, arguments.skip_md5, arguments.stock_userdata)
+    make_disk(arguments.disk, image_dir, pit_path, records, arguments.stock_userdata)
     if not arguments.keep_work: shutil.rmtree(work)
-    BF.step("done: %s (%d partitions in %d luns)" % (arguments.disk, len(layout), len({p["lun"] for p in layout})))
     return 0
 
 

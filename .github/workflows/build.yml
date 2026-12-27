@@ -13,6 +13,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  m52:
+    name: Galaxy M52 5G, Windows (MSYS2 UCRT64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Build
+        # Generic x86-64 code: the .exe runs on other CPUs than this runner's.
+        run: DM2Q_BUILD_DIR=build-windows-m52 sh tools/windows/build.sh -DDM2Q_SOC=yupik -DDM2Q_NATIVE_CPU=OFF
+
+      - name: The .exe starts
+        run: build-windows-m52/dm2q-emu.exe --help
+
+      - name: Upload dm2q-emu.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: dm2q-emu-m52-windows-x64
+          path: build-windows-m52/dm2q-emu.exe
+          if-no-files-found: error
+
   windows:
     name: Windows (MSYS2 UCRT64)
     runs-on: windows-latest

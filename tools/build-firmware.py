@@ -1,6 +1,7 @@
 import argparse
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -46,6 +47,7 @@ DTBO_MAGIC = 0xD7B7AB1E
 KALAMA_V2_MSM_ID = (0x207, 0x20000)
 SUPPORTED_MODEL = "S916B"
 SUPPORTED_FAMILY = "S916"
+M52_MODEL = "M526B"
 RAMDISK_TYPE_RECOVERY = 2
 BOOTCONFIG_MAGIC = b"#BOOTCONFIG\n"
 
@@ -85,30 +87,34 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def firmware_model(zip_path):
-    """The model in the AP archive's build id, e.g. S916B from AP_S916BXXU3BWK5_..., or None."""
-    try:
-        with zipfile.ZipFile(zip_path) as archive:
-            names = [os.path.basename(name) for name in archive.namelist()]
-    except zipfile.BadZipFile:
-        fail(zip_path + " is not a zip file")
+def firmware_model(path):
+    """The model in the AP archive's build id, e.g. S916B from AP_S916BXXU3BWK5_..., or None. Takes the firmware zip or
+    a folder with its .tar.md5 archives."""
+    if os.path.isdir(path):
+        names = os.listdir(path)
+    else:
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = [os.path.basename(name) for name in archive.namelist()]
+        except zipfile.BadZipFile:
+            fail(path + " is not a zip file")
 
     builds = [name[3:].split("_")[0] for name in names if name.startswith("AP_") and name.endswith(".tar.md5")]
 
     return builds[0][:len(SUPPORTED_MODEL)] if len(builds) == 1 else None
 
 
-def check_model(zip_path):
-    """Stops before hours of unpacking when the firmware belongs to another phone."""
-    model = firmware_model(zip_path)
+def check_model(path):
+    """The firmware's model. Stops before hours of unpacking when it belongs to another phone."""
+    model = firmware_model(path)
 
-    if model is None or model == SUPPORTED_MODEL: return
+    if model is None or model in (SUPPORTED_MODEL, M52_MODEL): return model
     if model.startswith(SUPPORTED_FAMILY):
         step("warning: this is SM-%s firmware; dm2q-emu is built and tested with SM-%s" % (model, SUPPORTED_MODEL))
-        return
+        return model
 
-    fail("this is firmware for the SM-%s. dm2q-emu emulates only the Galaxy S23+ (SM-%s, Snapdragon 8 Gen 2), "
-         "so it needs SM-%s firmware" % (model, SUPPORTED_MODEL, SUPPORTED_MODEL))
+    fail("this is firmware for the SM-%s. dm2q-emu emulates the Galaxy M52 5G (SM-%s) and the Galaxy S23+ (SM-%s), "
+         "so it needs the firmware of one of them" % (model, M52_MODEL, SUPPORTED_MODEL))
 
 
 def unpack_zip(zip_path, tar_dir):
@@ -486,6 +492,17 @@ def make_sparse(handle):
                                          ctypes.byref(returned), None))
 
 
+def set_size(handle, size):
+    """Extends a file marked sparse and leaves the new part a hole. On Windows truncate() writes the zeros instead: about
+    an hour, and the whole size allocated, for a 119 GiB disk."""
+    if os.name != "nt":
+        handle.truncate(size)
+        return
+
+    handle.seek(size - 1)
+    handle.write(b"\0")
+
+
 def build_disk(disk_path, layout, total_blocks, image_dir):
     step("writing %s (%d GiB)" % (disk_path, total_blocks * BLOCK >> 30))
     temporary = disk_path + ".partial"
@@ -493,7 +510,7 @@ def build_disk(disk_path, layout, total_blocks, image_dir):
 
     with open(temporary, "wb") as disk:
         if not make_sparse(disk): step("warning: %s is not sparse and takes its full size on disk" % disk_path)
-        disk.truncate(total_blocks * BLOCK)
+        set_size(disk, total_blocks * BLOCK)
         entries = gpt_entries(layout)
         entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
         backup_entries = total_blocks - 1 - ENTRY_BLOCKS
@@ -941,13 +958,53 @@ def build_boot_inputs(image_dir, output_dir, board_revision):
             "overlay": overlay["model"], "board_revision": board_revision}
 
 
+def load_m52(name):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m52", name)
+    spec = importlib.util.spec_from_file_location(name[:-3].replace("-", "_"), path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    return module
+
+
+def build_m52(arguments, work):
+    """The Galaxy M52 5G: another boot image format, device tree and disk layout (tools/m52)."""
+    boot_builder = load_m52("build-boot.py")
+    disk_builder = load_m52("build-disk.py")
+    source = arguments.zip
+
+    if not os.path.isdir(source):
+        source = os.path.join(work, "tars")
+        unpack_zip(arguments.zip, source)
+
+    image_dir, pit_path, records = disk_builder.extract(source, work, stock_userdata=arguments.stock_userdata)
+    revision = boot_builder.BOARD_REVISION if arguments.board_revision is None else arguments.board_revision
+    boot = boot_builder.build_boot_inputs(image_dir, arguments.output, revision)
+    disk_builder.make_disk(os.path.join(arguments.output, "disk.img"), image_dir, pit_path, records,
+                           arguments.stock_userdata)
+
+    with open(os.path.join(arguments.output, "boot.json"), "w") as handle:
+        json.dump(boot, handle, indent=2)
+
+    write_checksums(arguments.output, boot["files"])
+
+
+def write_checksums(output, names):
+    with open(os.path.join(output, "SHA256SUMS"), "w") as handle:
+        for name in names:
+            handle.write("%s  %s\n" % (sha256_file(os.path.join(output, name)), name))
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Turn a Samsung SM-S916B firmware zip into dm2q-emu boot inputs and a disk")
-    parser.add_argument("zip", help="SAMFW firmware zip")
-    parser.add_argument("output", help="directory for Image, ramdisk.cpio, dtb-dm2q.dtb, cmdline and disk.img")
-    parser.add_argument("--work", help="scratch directory for unpacked archives (default: next to the zip)")
-    parser.add_argument("--board-revision", type=int, default=13, help="board revision used to pick the dtbo overlay")
+    parser = argparse.ArgumentParser(description="Turn Samsung SM-M526B or SM-S916B firmware into dm2q-emu boot inputs and a disk")
+    parser.add_argument("zip", help="firmware zip, or a folder with its AP_/BL_/CP_/CSC_ .tar.md5 archives (SM-M526B only)")
+    parser.add_argument("output", help="directory for Image, ramdisk.cpio, the .dtb, cmdline and disk.img")
+    parser.add_argument("--work", help="scratch directory for unpacked archives (default: next to the firmware)")
+    parser.add_argument("--board-revision", type=int, help="board revision used to pick the dtbo overlay (default: 5 for the "
+                                                           "SM-M526B, 13 for the SM-S916B)")
     parser.add_argument("--keep-work", action="store_true", help="keep the unpacked archives and images afterwards")
+    parser.add_argument("--stock-userdata", action="store_true", help="SM-M526B: keep the firmware's preloaded apps in "
+                                                                      "userdata, for a much longer first boot")
     arguments = parser.parse_args()
 
     if PYTHON_ARCHIVES:
@@ -957,21 +1014,29 @@ def main():
             fail("the lz4 Python package is required: py -m pip install lz4 (tools\\windows\\setup.ps1 installs it)")
     elif not shutil.which("lz4"):
         fail("lz4 is required (macOS: brew install lz4; MSYS2: pacman -S lz4)")
-    if not os.path.isfile(arguments.zip): fail("no such file " + arguments.zip)
-    check_model(arguments.zip)
+    if not os.path.exists(arguments.zip): fail("no such file or folder " + arguments.zip)
+    model = check_model(arguments.zip)
+    if os.path.isdir(arguments.zip) and model != M52_MODEL: fail("a folder is accepted only for SM-M526B firmware; pass the zip")
 
-    build = os.path.basename(arguments.zip)[:-4]
-    work = arguments.work or os.path.join(os.path.dirname(os.path.abspath(arguments.zip)), "work-" + build)
+    firmware = os.path.abspath(arguments.zip)
+    build = os.path.basename(firmware) if os.path.isdir(firmware) else os.path.basename(firmware)[:-4]
+    work = arguments.work or os.path.join(os.path.dirname(firmware), "work-" + build)
     tar_dir = os.path.join(work, "tars")
     image_dir = os.path.join(work, "images")
     os.makedirs(arguments.output, exist_ok=True)
+
+    if model == M52_MODEL:
+        build_m52(arguments, work)
+        if not arguments.keep_work: shutil.rmtree(work)
+        step("done: %s" % arguments.output)
+        return
 
     unpack_zip(arguments.zip, tar_dir)
     extraction = extract_all(tar_dir, image_dir)
     pit_name, pit_entries = read_pit(image_dir)
     layout, total_blocks = plan_layout(pit_entries, image_dir)
     build_disk(os.path.join(arguments.output, "disk.img"), layout, total_blocks, image_dir)
-    boot = build_boot_inputs(image_dir, arguments.output, arguments.board_revision)
+    boot = build_boot_inputs(image_dir, arguments.output, 13 if arguments.board_revision is None else arguments.board_revision)
 
     with open(os.path.join(arguments.output, "extraction.json"), "w") as handle:
         json.dump(extraction, handle, indent=2)
@@ -982,9 +1047,7 @@ def main():
     with open(os.path.join(arguments.output, "boot.json"), "w") as handle:
         json.dump(boot, handle, indent=2)
 
-    with open(os.path.join(arguments.output, "SHA256SUMS"), "w") as handle:
-        for name in ("Image", "ramdisk.cpio", "dtb-dm2q.dtb", "cmdline"):
-            handle.write("%s  %s\n" % (sha256_file(os.path.join(arguments.output, name)), name))
+    write_checksums(arguments.output, ("Image", "ramdisk.cpio", "dtb-dm2q.dtb", "cmdline"))
 
     if not arguments.keep_work: shutil.rmtree(work)
 

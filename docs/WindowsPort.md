@@ -1,5 +1,8 @@
 # Windows port: status and where it stands
 
+This page is about the Galaxy S23+ target as of 2026-12-18. The Galaxy M52 5G boots on Windows since
+then: see the README.
+
 Last updated 2026-12-18. The work was done on branch `claude/happy-turing-wdf4rl` and merged
 into this fork's `main`.
 
@@ -14,7 +17,7 @@ firmware, build the boot inputs and run a full boot. Then fix whatever stops it.
 
 1. Download an SM-S916B firmware zip, for example from samfw.com, the format
    `tools/build-firmware.py` was written for. Any region works; ZTO (Brazil) is fine. Do not
-   use SM-M526B (Galaxy M52) firmware: it is a different phone and the builder refuses it.
+   use SM-M526B (Galaxy M52) firmware here: it is a different phone, with its own .exe and launcher.
    Keep about 50 GB free.
 2. From PowerShell, in the repository root:
 

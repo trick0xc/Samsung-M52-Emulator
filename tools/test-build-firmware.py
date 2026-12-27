@@ -133,12 +133,13 @@ def main():
         check(builder.firmware_model(model_zip("S916B")) == "S916B", "firmware_model reads S916B from the AP archive name")
         builder.check_model(model_zip("S916B"))
         check(True, "check_model accepts SM-S916B firmware")
+        check(builder.check_model(model_zip("M526B")) == "M526B", "check_model accepts SM-M526B firmware")
         try:
-            builder.check_model(model_zip("M526B"))
+            builder.check_model(model_zip("A546B"))
             refused = False
         except SystemExit:
             refused = True
-        check(refused, "check_model refuses firmware for another phone (SM-M526B)")
+        check(refused, "check_model refuses firmware for another phone (SM-A546B)")
 
         legacy = legacy_lz4(boot, builder.LZ4_LEGACY_BLOCK_BYTES)
         check(builder.decompress(legacy) == boot, "decompress reads legacy lz4 (kernel images)")
@@ -151,6 +152,25 @@ def main():
             for index, offset in enumerate(DATA_OFFSETS):
                 handle.seek(offset)
                 handle.write(sample(4096, 10 + index))
+        grown = os.path.join(work, "grown.img")
+        with open(grown, "wb") as handle:
+            builder.make_sparse(handle)
+            builder.set_size(handle, DISK_BYTES)
+        check(os.path.getsize(grown) == DISK_BYTES and allocated_bytes(grown) < DISK_BYTES // 4,
+              "set_size leaves a hole: %d KiB allocated" % (allocated_bytes(grown) >> 10))
+
+        userdata = os.path.join(work, "userdata.img")
+        disk_builder = builder.load_m52("build-disk.py")
+        with open(userdata, "wb") as handle:
+            builder.make_sparse(handle)
+            disk_builder.write_empty_userdata(handle, {"start": 0, "size": disk_builder.EMPTY_USERDATA_BYTES})
+        with open(userdata, "rb") as handle:
+            handle.seek(1024)
+            superblock = handle.read(80)
+        check(struct.unpack_from("<I", superblock)[0] == 0xF2F52010, "the empty M52 userdata starts with an F2FS superblock")
+        check(struct.unpack_from("<Q", superblock, 36)[0] == disk_builder.EMPTY_USERDATA_BYTES // 4096,
+              "its block count is the partition's")
+
         copy = os.path.join(work, "copy.img")
         copier.copy_disk(disk, copy)
         with open(disk, "rb") as left, open(copy, "rb") as right:

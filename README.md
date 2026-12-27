@@ -1,5 +1,10 @@
 # Samsung-Phone-Emulator
 
+This fork adds the **Samsung Galaxy M52 5G** (SM-M526B, Snapdragon 778G / SM7325 "Yupik") on
+Windows to [Reveny's Samsung-Phone-Emulator](https://github.com/reveny/Samsung-Phone-Emulator).
+Start at [Galaxy M52 5G on Windows](#galaxy-m52-5g-on-windows). The rest of this file is about the
+original Galaxy S23 target.
+
 This project is an emulator for the Samsung Galaxy S23 (SM-S916B, codename `dm2q`)
 which has a Qualcomm Snapdragon 8 Gen 2 (SM8550, "Kalama").
 
@@ -7,6 +12,53 @@ This emulator runs on Apple silicon Macs (arm64) and runs the unmodified stock f
 It specifically does not modify the rom and rather emulates every needed hardware device.
 An experimental Windows build runs on the software interpreter instead; see
 [Windows (experimental)](#windows-experimental).
+
+## Galaxy M52 5G on Windows
+
+The emulator runs the phone's stock firmware unmodified. You bring the firmware; everything else is
+built from it. No Samsung or Qualcomm file is in this repository.
+
+You need:
+
+- Windows 10 version 1803 or later, 64-bit, with 16 GB of RAM. The phone has 8 GiB of its own.
+- A graphics card with OpenGL 4.6. Without one the GPU is drawn by the processor, far slower.
+- Python 3.8 or later: `winget install -e --id Python.Python.3.12`.
+- About 45 GB free while the firmware is unpacked, and about 25 GB afterwards.
+- The stock firmware of the **SM-M526B**, as a zip or as a folder with its `AP_`, `BL_`, `CP_` and
+  `CSC_` `.tar.md5` files. It was built and tested with `M526BXXS7CYD2` (Android 13, ZTO). Other
+  Android 13 versions of the same phone have not been tried.
+
+Get `dm2q-emu.exe` from the `dm2q-emu-m52-windows-x64` artifact of the latest **Build** run in the
+Actions tab and put it in `build-windows-m52\`. Then, in PowerShell, from the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\windows\setup.ps1
+py tools\build-firmware.py PATH\TO\FIRMWARE boot-inputs\M52
+powershell -ExecutionPolicy Bypass -File tools\windows\run-m52.ps1 -Firmware boot-inputs\M52
+```
+
+The first boot is the long one: Android compiles its apps, as a new phone does. Closing the window
+saves the phone, and the next launch opens it where it was. `-ColdBoot` restarts it instead. The mouse
+is the touchscreen, `P` is the power key, and Page Up and Page Down are the volume keys.
+
+What works: boot to the setup wizard, display, touch, GPU through the PC's graphics
+card, encrypted storage, keymaster, battery and charger, save and resume.
+
+What does not work yet:
+
+- Wi-Fi: the driver loads and then fails when it wakes from suspend.
+- Sound: the sound card registers, but no playback has been seen.
+- Camera: its service keeps restarting.
+- No modem (calls, SIM, mobile data), fingerprint reader, NFC or GPS.
+
+To build the .exe yourself, use an MSYS2 UCRT64 shell with the packages listed under
+[Get dm2q-emu.exe](#get-dm2q-emuexe):
+
+```sh
+DM2Q_BUILD_DIR=build-windows-m52 sh tools/windows/build.sh -DDM2Q_SOC=yupik
+```
+
+`tools/windows/build-pgo.sh` makes a faster one, trained on the M52's own boot.
 
 ## Highlights
 

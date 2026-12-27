@@ -29,7 +29,7 @@ def copy_disk(source, destination):
         if not builder.make_sparse(writer):
             print("copy-disk: warning: %s is not sparse and takes its full size on disk" % destination, flush=True)
         total = os.fstat(reader.fileno()).st_size
-        writer.truncate(total)
+        builder.set_size(writer, total)
         position = 0
         reported = 0
 
