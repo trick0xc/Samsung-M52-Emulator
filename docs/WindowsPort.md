@@ -3,8 +3,7 @@
 This page is about the Galaxy S23+ target as of 2026-12-18. The Galaxy M52 5G boots on Windows since
 then: see the README.
 
-Last updated 2026-12-18. The work was done on branch `claude/happy-turing-wdf4rl` and merged
-into this fork's `main`.
+Last updated 2026-12-18.
 
 ## Where we left off
 
