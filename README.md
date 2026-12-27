@@ -48,7 +48,7 @@ What does not work yet:
 
 - Wi-Fi: the driver loads and then fails when it wakes from suspend.
 - Sound: the sound card registers, but no playback has been seen.
-- Hardware video decoding: apps use the processor instead.
+- Hardware video decoding.
 
 Left out on purpose, since this runs on a PC: the cameras take no pictures. There is no modem either (calls, SIM, mobile
 data), fingerprint reader, NFC or GPS.

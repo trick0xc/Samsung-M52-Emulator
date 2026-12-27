@@ -89,6 +89,7 @@ GitHub Actions (`.github/workflows/build.yml`) builds and tests on a Windows run
 | --- | --- |
 | `tools/smoke-test.py` | Boots a stub kernel, drives the control socket, checks the RAM dump and its refusal to overwrite, opens the window. With `--launcher`, also boots a stub firmware folder through `run-stock.ps1`. |
 | `tools/test-cpu-modes.py` | 20 checks on `tools/tests/cpu-modes.img`: EL1 boot, HVC to PSCI and RKP, the AArch32 register, FP and TLS handover, ARM and Thumb, SVC, undefined instruction, instruction abort, a timer interrupt from Thumb code, 5000 system calls in a row, and HVC/SMC at AArch64 EL0. |
+| `tools/test-snapshot-32bit.py` | Saves a snapshot while a 32-bit program runs, opens it in a new process, and checks that the program goes on with its registers intact. |
 | `tools/test-build-firmware.py` | The builder's zip, `.tar.md5` and lz4 handling (frames, legacy, skippable) and sparse disk copies, on synthetic Samsung-style archives. |
 
 The workflow repeats the setup as a user would: `setup.ps1`, Windows PowerShell 5.1 and plain

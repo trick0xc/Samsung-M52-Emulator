@@ -76,6 +76,9 @@ jobs:
       - name: CPU modes test (Samsung RKP and AArch32 user mode)
         run: python3 tools/test-cpu-modes.py build-windows/dm2q-emu.exe
 
+      - name: Snapshot of a 32-bit program
+        run: python3 tools/test-snapshot-32bit.py build-windows/dm2q-emu.exe
+
       - name: Upload dm2q-emu.exe
         uses: actions/upload-artifact@v4
         with:
