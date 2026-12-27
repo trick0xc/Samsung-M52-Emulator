@@ -1801,7 +1801,7 @@ Machine::Config Machine::DefaultConfig()
     config.diskPath = nullptr;
     config.diskReadOnly = false;
     config.commandLine = Machine::DEFAULT_COMMAND_LINE;
-    config.ramBase = Machine::SM8550_RAM_BASE;
+    config.ramBase = Machine::DEFAULT_RAM_BASE;
     config.ramSize = Machine::DEFAULT_RAM_SIZE;
     config.dtbAddress = 0;
     config.coreCount = Machine::DEFAULT_CORE_COUNT;
@@ -2173,7 +2173,7 @@ Types::Status Machine::BuildDeviceTree(const void* source, Types::U64 sourceLeng
     banks[bankCount].size = ramSize;
     bankCount = bankCount + 1;
 
-    if (FitsInCells(edit.addressCells, Machine::SEC_DEBUG_RAM_BASE) && FitsInCells(edit.sizeCells, Machine::SEC_DEBUG_RAM_SIZE))
+    if (Machine::SEC_DEBUG_RAM_PRESENT && FitsInCells(edit.addressCells, Machine::SEC_DEBUG_RAM_BASE) && FitsInCells(edit.sizeCells, Machine::SEC_DEBUG_RAM_SIZE))
     {
         banks[bankCount].base = Machine::SEC_DEBUG_RAM_BASE;
         banks[bankCount].size = Machine::SEC_DEBUG_RAM_SIZE;
@@ -2834,7 +2834,7 @@ Types::Status Machine::Initialise(const Machine::Config& config)
         status = Memory::Initialise(memoryConfig);
         if (!Types::IsOk(status)) return FailStatus(Machine::Stage::Memory, "guest RAM could not be allocated", status);
 
-        status = Memory::AddBank(Machine::SEC_DEBUG_RAM_BASE, Machine::SEC_DEBUG_RAM_SIZE);
+        if (Machine::SEC_DEBUG_RAM_PRESENT) status = Memory::AddBank(Machine::SEC_DEBUG_RAM_BASE, Machine::SEC_DEBUG_RAM_SIZE);
         if (!Types::IsOk(status)) return FailStatus(Machine::Stage::Memory, "the secure debug RAM bank could not be allocated", status);
     }
 
@@ -2940,7 +2940,7 @@ Types::Status Machine::Initialise(const Machine::Config& config)
     gBoot = {};
     gBoot.entryPoint = config.bootChain ? 0 : config.ramBase;
     gBoot.loadAddress = config.bootChain ? 0 : config.ramBase;
-    gBoot.dtbAddress = config.bootChain ? 0 : (config.dtbAddress != 0 ? config.dtbAddress : config.ramBase + Machine::DEFAULT_DTB_OFFSET);
+    gBoot.dtbAddress = config.bootChain ? 0 : (config.dtbAddress != 0 ? config.dtbAddress : config.ramBase + Machine::KERNEL_OFFSET + Machine::DEFAULT_DTB_OFFSET);
 
     const bool recovery = gBootMode == Machine::BootMode::Recovery;
     std::vector<Types::U8> recoveryKernel;
@@ -2964,7 +2964,7 @@ Types::Status Machine::Initialise(const Machine::Config& config)
         else status = FileSize(config.kernelPath, gBoot.imageBytes);
         if (!Types::IsOk(status)) return FailStatus(Machine::Stage::Image, "kernel image size could not be determined", status);
 
-        gBoot.loadAddress = Machine::PlacementAddress(config.ramBase, gBoot.header);
+        gBoot.loadAddress = Machine::PlacementAddress(config.ramBase + Machine::KERNEL_OFFSET, gBoot.header);
         gBoot.entryPoint = gBoot.loadAddress;
 
         const Types::U64 reserved = gBoot.header.imageSize != 0 ? gBoot.header.imageSize : gBoot.imageBytes;
@@ -3268,10 +3268,9 @@ Types::Status Machine::Initialise(const Machine::Config& config)
                  static_cast<unsigned long long>(gBoot.initrdAddress + gBoot.initrdBytes));
     }
 
-    LOG_INFO(Log::Category::General, "machine: ready, %u cores, ram 0x%llx+0x%llx, debug ram 0x%llx+0x%llx, entry 0x%llx, dtb 0x%llx",
+    LOG_INFO(Log::Category::General, "machine: ready, %u cores, ram 0x%llx+0x%llx, entry 0x%llx, dtb 0x%llx",
              config.coreCount, static_cast<unsigned long long>(config.ramBase), static_cast<unsigned long long>(config.ramSize),
-             static_cast<unsigned long long>(Machine::SEC_DEBUG_RAM_BASE),
-             static_cast<unsigned long long>(Machine::SEC_DEBUG_RAM_SIZE), static_cast<unsigned long long>(gBoot.entryPoint),
+             static_cast<unsigned long long>(gBoot.entryPoint),
              static_cast<unsigned long long>(gBoot.dtbAddress));
 
     return Types::Status::Ok;

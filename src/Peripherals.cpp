@@ -1188,7 +1188,9 @@ Types::Status Peripherals::RegisterAll()
 
     registeredCount = 0;
 
-    aossLine = Irq::Allocate(Gic::SPI_BASE + static_cast<Types::U32>(SocMap::AOSS_QMP_IRQ), "aoss-qmp");
+#if !defined(DM2Q_SOC_YUPIK)
+    aossLine = Irq::Allocate(Gic::SPI_BASE + static_cast<Types::U32>(SocMap::AOSS_QMP_IRQ), "aoss-qmp"); // the M52 rings the IPCC
+#endif
     ipccLine = Irq::Allocate(Gic::SPI_BASE + static_cast<Types::U32>(SocMap::IPCC_IRQ), "ipcc");
 
     const Types::U32 upLowIrqs[Peripherals::TSENS_INSTANCE_COUNT] =
@@ -1224,20 +1226,28 @@ Types::Status Peripherals::RegisterAll()
 
     static const char* const QUP_NAMES[Peripherals::QUP_INSTANCE_COUNT] =
     {
+#if defined(DM2Q_SOC_YUPIK)
+        "qupv3-1-wrapper", "qupv3-0-wrapper"
+#else
         "qupv3-1-wrapper", "qupv3-2-wrapper", "qupv3-0-i2c-hub-wrapper"
+#endif
     };
 
     const Types::GuestPhys qupBases[Peripherals::QUP_INSTANCE_COUNT] =
     {
         SocMap::QUPV3_1_WRAPPER_BASE,
+#if !defined(DM2Q_SOC_YUPIK)
         SocMap::QUPV3_2_WRAPPER_BASE,
+#endif
         SocMap::QUPV3_0_I2C_HUB_WRAPPER_BASE,
     };
 
     const Types::U64 qupSizes[Peripherals::QUP_INSTANCE_COUNT] =
     {
         SocMap::QUPV3_1_WRAPPER_SIZE,
+#if !defined(DM2Q_SOC_YUPIK)
         SocMap::QUPV3_2_WRAPPER_SIZE,
+#endif
         SocMap::QUPV3_0_I2C_HUB_WRAPPER_SIZE,
     };
 
@@ -1254,11 +1264,14 @@ Types::Status Peripherals::RegisterAll()
     status = AddRegion("prng", SocMap::PRNG_BASE, SocMap::PRNG_SIZE, PrngRead, PrngWrite, nullptr);
     if (!Types::IsOk(status)) return status;
 
-    status = AddRegion("sec-noc", SocMap::SEC_NOC_BASE, SocMap::SEC_NOC_SIZE, SecNocRead, SecNocWrite, nullptr);
-    if (!Types::IsOk(status)) return status;
+    if (SocMap::SM8550_ONLY_BLOCKS_PRESENT)
+    {
+        status = AddRegion("sec-noc", SocMap::SEC_NOC_BASE, SocMap::SEC_NOC_SIZE, SecNocRead, SecNocWrite, nullptr);
+        if (!Types::IsOk(status)) return status;
 
-    status = AddRegion("sec-prng", SocMap::SEC_PRNG_BASE, SocMap::SEC_PRNG_SIZE, PrngRead, PrngWrite, nullptr);
-    if (!Types::IsOk(status)) return status;
+        status = AddRegion("sec-prng", SocMap::SEC_PRNG_BASE, SocMap::SEC_PRNG_SIZE, PrngRead, PrngWrite, nullptr);
+        if (!Types::IsOk(status)) return status;
+    }
 
     status = AddRegion("hwspinlock", SocMap::HWSPINLOCK_BASE, SocMap::HWSPINLOCK_SIZE, HwspinlockRead, HwspinlockWrite,
                        nullptr);
@@ -1276,8 +1289,11 @@ Types::Status Peripherals::RegisterAll()
     status = AddRegion("llcc-broadcast", SocMap::LLCC_BROADCAST_BASE, SocMap::LLCC_BROADCAST_SIZE, LlccRead, LlccWrite, nullptr);
     if (!Types::IsOk(status)) return status;
 
-    status = AddRegion("llcc-broadcast-and", SocMap::LLCC_BROADCAST_AND_BASE, SocMap::LLCC_BROADCAST_AND_SIZE, LlccAndRead, LlccAndWrite, nullptr);
-    if (!Types::IsOk(status)) return status;
+    if (SocMap::SM8550_ONLY_BLOCKS_PRESENT)
+    {
+        status = AddRegion("llcc-broadcast-and", SocMap::LLCC_BROADCAST_AND_BASE, SocMap::LLCC_BROADCAST_AND_SIZE, LlccAndRead, LlccAndWrite, nullptr);
+        if (!Types::IsOk(status)) return status;
+    }
 
     status = AddRegion("sleep-counter", SocMap::SLEEP_COUNTER_BASE, SocMap::SLEEP_COUNTER_SIZE, SleepCounterRead, SleepCounterWrite, nullptr);
     if (!Types::IsOk(status)) return status;

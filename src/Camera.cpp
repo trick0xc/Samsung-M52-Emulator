@@ -202,6 +202,39 @@ namespace
     };
 
     const BlockSpec BLOCKS[] = {
+#if defined(DM2Q_SOC_YUPIK)
+        // The M52's blocks (devicetree). Its image pipeline is another generation than the S23's, so the ISP, the sensor
+        // decoders and the ICP are plain registers until they are modelled.
+        { "cam_icp_qgic", 0x0AC00000ull, 0x6000, Kind::Generic, NO_INTERRUPT },
+        { "cam_icp_sierra", 0x0AC10000ull, 0x8000, Kind::Generic, NO_INTERRUPT },
+        { "cam_icp_csr", 0x0AC18000ull, 0x3000, Kind::Generic, NO_INTERRUPT },
+        { "cam_cpas_cdm0", 0x0AC48000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_cci0", 0x0AC4A000ull, 0x1000, Kind::Cci, 460 },
+        { "cam_cci1", 0x0AC4B000ull, 0x1000, Kind::Cci, 271 },
+        { "cam_jpeg_enc0", 0x0AC4E000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
+        { "cam_jpeg_dma0", 0x0AC52000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
+        { "cam_lrme", 0x0AC6B000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_bps", 0x0AC6F000ull, 0x8000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ipe0", 0x0AC87000ull, 0xA000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife0", 0x0ACAF000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csid0", 0x0ACB3000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife0_bus", 0x0ACB4000ull, 0x200, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife1", 0x0ACB6000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csid1", 0x0ACBA000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife1_bus", 0x0ACBB000ull, 0x200, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife2", 0x0ACBD000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csid2", 0x0ACC1000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife2_bus", 0x0ACC2000ull, 0x200, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife_lite0", 0x0ACC4000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csid_lite0", 0x0ACC8000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife_lite1", 0x0ACCB000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csid_lite1", 0x0ACCF000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csiphy0", 0x0ACE0000ull, 0x2000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csiphy1", 0x0ACE2000ull, 0x2000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csiphy2", 0x0ACE4000ull, 0x2000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csiphy3", 0x0ACE6000ull, 0x2000, Kind::Generic, NO_INTERRUPT },
+        { "cam_csiphy4", 0x0ACE8000ull, 0x2000, Kind::Generic, NO_INTERRUPT },
+#else
         { "cam_icp_csr", 0x0AC01000ull, 0x400, Kind::IcpCsr, NO_INTERRUPT },
         { "cam_icp_cirq", 0x0AC01800ull, 0x400, Kind::IcpCirq, 463 },
         { "cam_icp_wd0", 0x0AC04000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
@@ -239,6 +272,7 @@ namespace
         { "cam_tpg13", 0x0ACF6000ull, 0x400, Kind::Generic, NO_INTERRUPT },
         { "cam_tpg14", 0x0ACF7000ull, 0x400, Kind::Generic, NO_INTERRUPT },
         { "cam_tpg15", 0x0ACF8000ull, 0x400, Kind::Generic, NO_INTERRUPT },
+#endif
     };
 
     constexpr Types::U32 BLOCK_COUNT = sizeof(BLOCKS) / sizeof(BLOCKS[0]);
@@ -1194,7 +1228,7 @@ Types::Status Camera::Initialise()
         }
     }
 
-    LOG_INFO(Log::Category::Device, "camera: %u Titan 780 blocks registered", BLOCK_COUNT);
+    LOG_INFO(Log::Category::Device, "camera: %u blocks registered", BLOCK_COUNT);
     return Types::Status::Ok;
 }
 

@@ -23,10 +23,15 @@ add_compile_options(
 
 find_package(Threads REQUIRED)
 
-# The emulated SoC. kalama (SM8550, Galaxy S23+ SM-S916B) is the default and the reference board;
-# yupik (SM7325, Galaxy M52 5G SM-M526B) moves block bases, interrupt routing and devicetree
-# bindings to the M52's own values. The device models themselves are shared.
-set(DM2Q_SOC "kalama" CACHE STRING "Emulated SoC: kalama (SM8550) or yupik (SM7325)")
+# The emulated phone. yupik (SM7325, Galaxy M52 5G SM-M526B) is this fork's, and the default on Windows. kalama (SM8550,
+# Galaxy S23+ SM-S916B) is the original one. Addresses, interrupts, clocks, memory map and identities are each phone's own;
+# the device models are shared.
+if(WIN32)
+    set(DM2Q_SOC_DEFAULT "yupik")
+else()
+    set(DM2Q_SOC_DEFAULT "kalama")
+endif()
+set(DM2Q_SOC "${DM2Q_SOC_DEFAULT}" CACHE STRING "Emulated SoC: kalama (SM8550) or yupik (SM7325)")
 set_property(CACHE DM2Q_SOC PROPERTY STRINGS kalama yupik)
 if(DM2Q_SOC STREQUAL "yupik")
     add_compile_definitions(DM2Q_SOC_YUPIK=1)

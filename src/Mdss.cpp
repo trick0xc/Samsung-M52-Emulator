@@ -1820,11 +1820,14 @@ Types::Status Mdss::RegisterAll()
     status = AddRegion("dsi-phy0", SocMap::DSI_PHY0_BASE, SocMap::DSI_PHY0_SIZE, DsiPhyRead, DsiPhyWrite, &phyPortIndex[0]);
     if (!Types::IsOk(status)) return status;
 
-    status = AddRegion("dsi1", SocMap::DSI1_BASE, SocMap::DSI1_SIZE, DsiRead, DsiWrite, &dsiPortIndex[1]);
-    if (!Types::IsOk(status)) return status;
+    if (SocMap::SM8550_ONLY_BLOCKS_PRESENT)
+    {
+        status = AddRegion("dsi1", SocMap::DSI1_BASE, SocMap::DSI1_SIZE, DsiRead, DsiWrite, &dsiPortIndex[1]);
+        if (!Types::IsOk(status)) return status;
 
-    status = AddRegion("dsi-phy1", SocMap::DSI_PHY1_BASE, SocMap::DSI_PHY1_SIZE, DsiPhyRead, DsiPhyWrite, &phyPortIndex[1]);
-    if (!Types::IsOk(status)) return status;
+        status = AddRegion("dsi-phy1", SocMap::DSI_PHY1_BASE, SocMap::DSI_PHY1_SIZE, DsiPhyRead, DsiPhyWrite, &phyPortIndex[1]);
+        if (!Types::IsOk(status)) return status;
+    }
 
     status = AddRegion("vbif", SocMap::VBIF_BASE, SocMap::VBIF_SIZE, VbifRead, VbifWrite, nullptr);
     if (!Types::IsOk(status)) return status;

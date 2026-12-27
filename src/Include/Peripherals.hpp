@@ -5,7 +5,11 @@
 
 namespace Peripherals
 {
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr Types::U32 QUP_INSTANCE_COUNT = 2; // qupv3_0 and qupv3_1
+#else
     static constexpr Types::U32 QUP_INSTANCE_COUNT = 3;
+#endif
     static constexpr Types::U64 NANOS_PER_SECOND = 1000000000ULL;
     static constexpr Types::U64 QUP_HW_VERSION_OFFSET = 0x0004ull;
     static constexpr Types::U32 QUP_HW_VERSION_VALUE = 0x60000000u;
@@ -125,8 +129,13 @@ namespace Peripherals
     static constexpr Types::U64 LLCC_LCP_ACTIVATE = 0x054ull;
     static constexpr Types::U64 LLCC_LCP_STATUS = 0x058ull;
     static constexpr Types::U32 LLCC_LCP_DONE = 1u << 4;
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr Types::U32 LLCC_BANK_COUNT = 2;
+    static constexpr Types::U64 LLCC_BANK_STRIDE = 0x80000ull;
+#else
     static constexpr Types::U32 LLCC_BANK_COUNT = 4;
     static constexpr Types::U64 LLCC_BANK_STRIDE = 0x200000ull;
+#endif
 
     static constexpr Types::U32 LLCC_STATUS_RULE_COUNT = static_cast<Types::U32>(sizeof(LLCC_STATUS_RULES) / sizeof(LLCC_STATUS_RULES[0]));
 

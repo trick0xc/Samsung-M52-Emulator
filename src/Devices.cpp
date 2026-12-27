@@ -758,6 +758,14 @@ const char* Devices::ModuleName(Devices::Module module)
 bool Devices::ModuleIsPresent(Devices::Module module)
 {
     if (!IsValidModule(module)) return false;
+#if defined(DM2Q_SOC_YUPIK)
+    // The SM7325 has no secure processor, trust management engine or CPUCP, and its memory controller belongs to the boot
+    // chain, which does not run here.
+    if (module == Devices::Module::Spss || module == Devices::Module::Tme || module == Devices::Module::Shrm ||
+        module == Devices::Module::Ddrss || module == Devices::Module::Xpu) return false;
+#else
+    if (module == Devices::Module::LpassAudio) return false;
+#endif
     if (module == Devices::Module::Peripherals) return DEVICES_HAS_PERIPHERALS != 0;
     if (module == Devices::Module::Ufs) return DEVICES_HAS_UFS != 0;
     if (module == Devices::Module::Spss) return DEVICES_HAS_SPSS != 0;
@@ -768,9 +776,6 @@ bool Devices::ModuleIsPresent(Devices::Module module)
     if (module == Devices::Module::KgslSmmu) return DEVICES_HAS_KGSL_SMMU != 0;
     if (module == Devices::Module::Gpu) return DEVICES_HAS_GPU != 0;
     if (module == Devices::Module::GeniI2c) return DEVICES_HAS_GENI_I2C != 0;
-#if !defined(DM2Q_SOC_YUPIK)
-    if (module == Devices::Module::LpassAudio) return false;
-#endif
 
     return true;
 }

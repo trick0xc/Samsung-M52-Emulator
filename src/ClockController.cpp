@@ -330,11 +330,19 @@ static const Types::U32 DISPCC_RCGS[] =
 #else
 static const Types::U32 DISPCC_PLLS[] = { 0x0, 0x1000 };
 #endif
+#if defined(DM2Q_SOC_YUPIK)
+// CAMCC of the Yupik, from cam_cc_yupik_desc in the M52's Image (tools/m52/gcc-tables.py): 57 branches, 34 RCGs, 7 PLLs.
+static const Types::U32 CAMCC_PLLS[] =
+{
+    0x00000, 0x01000, 0x02000, 0x03000, 0x04000, 0x05000, 0x06000,
+};
+#else
 static const Types::U32 CAMCC_PLLS[] =
 {
     0x0, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000,
     0x7000, 0x8000, 0x9000, 0xa000, 0xb000, 0xc000,
 };
+#endif
 
 #if defined(DM2Q_SOC_YUPIK)
 // VIDEOCC do Yupik, tirado do video_cc_yupik_desc do Image do M52 por tools/m52/gcc-tables.py: 8 branches, 3 RCGs e a
@@ -384,6 +392,19 @@ static const Types::U32 DISPCC_RCGS[] =
 };
 #endif
 
+#if defined(DM2Q_SOC_YUPIK)
+static const Types::U32 CAMCC_BRANCHES[] =
+{
+    0x07070, 0x07054, 0x07038, 0x07028, 0x0c140, 0x0c148, 0x0c0f8, 0x0c114,
+    0x0c1a0, 0x0c11c, 0x0e0c4, 0x0e0e8, 0x0e10c, 0x0e134, 0x0e158, 0x0e0c8,
+    0x0e0ec, 0x0e110, 0x0e138, 0x0e15c, 0x0c1bc, 0x0c0d8, 0x0c0d0, 0x0a080,
+    0x0a028, 0x0a07c, 0x0a054, 0x0a038, 0x0b068, 0x0b028, 0x0b064, 0x0b054,
+    0x0b038, 0x0b0d4, 0x0b094, 0x0b0d0, 0x0b0c0, 0x0b0a4, 0x0c01c, 0x0c040,
+    0x0c038, 0x0c060, 0x0c084, 0x0c07c, 0x08040, 0x0803c, 0x08038, 0x08028,
+    0x0c0a4, 0x0c168, 0x0e018, 0x0e034, 0x0e050, 0x0e06c, 0x0e088, 0x0e0a4,
+    0x0c1d8,
+};
+#else
 static const Types::U32 CAMCC_BRANCHES[] =
 {
     0x10144, 0x10274, 0x103a4, 0x103b0, 0x104f8, 0x10504, 0x10508, 0x1051c,
@@ -398,7 +419,18 @@ static const Types::U32 CAMCC_BRANCHES[] =
     0x15d1c, 0x15e4c, 0x15e50, 0x15f80, 0x15f84, 0x160b4, 0x160b8, 0x161e8,
     0x161ec, 0x1631c, 0x16320,
 };
+#endif
 
+#if defined(DM2Q_SOC_YUPIK)
+static const Types::U32 CAMCC_RCGS[] =
+{
+    0x07010, 0x0c124, 0x0c0e0, 0x0c0fc, 0x0a064, 0x0e0ac, 0x0e0d0, 0x0e0f4,
+    0x0e11c, 0x0e140, 0x0703c, 0x0c0b8, 0x0a010, 0x0a03c, 0x0b010, 0x0b03c,
+    0x0b07c, 0x0b0a8, 0x0c004, 0x0c020, 0x0c048, 0x0c064, 0x08010, 0x0c08c,
+    0x0c150, 0x0e000, 0x0e01c, 0x0e038, 0x0e054, 0x0e070, 0x0e08c, 0x0c1c0,
+    0x07058, 0x0c1a4,
+};
+#else
 static const Types::U32 CAMCC_RCGS[] =
 {
     0x10018, 0x10148, 0x10278, 0x103cc, 0x11018, 0x11154, 0x11290, 0x12018,
@@ -408,11 +440,14 @@ static const Types::U32 CAMCC_RCGS[] =
     0x15720, 0x15850, 0x15980, 0x15ab8, 0x15bec, 0x15d20, 0x15e54, 0x15f88,
     0x160bc, 0x161f0,
 };
+#endif
 
+#if !defined(DM2Q_SOC_YUPIK)
 static const Types::U32 TCSRCC_BRANCHES[] =
 {
     0x15100, 0x15104, 0x15108, 0x15110, 0x15114, 0x15118,
 };
+#endif
 
 #if defined(DM2Q_SOC_YUPIK)
 // GPU CC do Yupik, tirado do gpu_cc_yupik_desc do Image do M52 por tools/m52/gcc-tables.py: 13 branches, 2 RCGs e as
@@ -506,7 +541,11 @@ static const BlockDescriptor BLOCK_DESCRIPTORS[ClockController::BLOCK_COUNT] =
     { "gcc", SocMap::GCC_BASE, SocMap::GCC_SIZE, Family::Gcc,
       nullptr, 0, nullptr, 0, nullptr, 0, SocMap::NO_IRQ, 0, 0 },
     { "tcsrcc", SocMap::TCSRCC_BASE, SocMap::TCSRCC_SIZE, Family::Clkcc,
+#if defined(DM2Q_SOC_YUPIK)
+      nullptr, 0, nullptr, 0, nullptr, 0, SocMap::NO_IRQ, 0, 0 }, // plain registers on the M52: its reference clocks are in the GCC
+#else
       TCSRCC_BRANCHES, CountOf(TCSRCC_BRANCHES), nullptr, 0, nullptr, 0, SocMap::NO_IRQ, 0, 0 },
+#endif
     { "gpucc", SocMap::GPUCC_BASE, SocMap::GPUCC_SIZE, Family::Gpucc,
       GPUCC_BRANCHES, CountOf(GPUCC_BRANCHES), GPUCC_RCGS, CountOf(GPUCC_RCGS),
       GPUCC_PLLS, CountOf(GPUCC_PLLS), SocMap::NO_IRQ, 0, 0 },
@@ -550,6 +589,20 @@ static const GdscRow GDSC_ROWS[] =
 {
     { ClockController::Block::Lpassaoncc, 0x0, 0xB8, 0x1 },
 };
+
+// The SM7325 has no camera RSC and its always-on, APSS and audio clocks are not where the SM8550 has them.
+static bool BlockPresent(Types::U32 index)
+{
+    const ClockController::Block block = static_cast<ClockController::Block>(index);
+
+    if (block == ClockController::Block::Apsscc) return SocMap::APSSCC_PRESENT;
+    if (block == ClockController::Block::CamRsc || block == ClockController::Block::Aosscc || block == ClockController::Block::Lpassaoncc)
+    {
+        return SocMap::SM8550_ONLY_BLOCKS_PRESENT;
+    }
+
+    return true;
+}
 
 static BlockState blocks[ClockController::BLOCK_COUNT];
 static ClockController::Config activeConfig{ true };
@@ -1308,7 +1361,7 @@ Types::Status ClockController::Initialise(const ClockController::Config& config)
         BlockState& block = blocks[index];
         const BlockDescriptor& descriptor = BLOCK_DESCRIPTORS[index];
 
-        if (descriptor.interruptId == SocMap::NO_IRQ) continue;
+        if (descriptor.interruptId == SocMap::NO_IRQ || !BlockPresent(index)) continue;
 
         const Types::U32 gicId = Gic::SPI_BASE + static_cast<Types::U32>(descriptor.interruptId);
 
@@ -1325,8 +1378,7 @@ Types::Status ClockController::Initialise(const ClockController::Config& config)
             const BlockDescriptor& descriptor = BLOCK_DESCRIPTORS[index];
             Mmio::Region region;
 
-            // A board without the APSS clock controller (yupik: its GIC redistributors sit there).
-            if (index == static_cast<Types::U32>(ClockController::Block::Apsscc) && !SocMap::APSSCC_PRESENT) continue;
+            if (!BlockPresent(index)) continue;
 
             region.base = descriptor.base;
             region.size = descriptor.size;

@@ -914,6 +914,8 @@ Types::Status Video::RegisterAll()
 
     for (Types::U32 index = 0; index < Video::REGION_COUNT; ++index)
     {
+        if (index == Video::EVA_REGION && !SocMap::SM8550_ONLY_BLOCKS_PRESENT) continue;
+
         const Types::Status status = RegisterEngine(engines[index]);
         if (!Types::IsOk(status)) return status;
     }

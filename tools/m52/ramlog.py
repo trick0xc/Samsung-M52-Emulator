@@ -2,7 +2,7 @@
 """Recovers the guest kernel log from a dm2q-emu RAM dump: python ramlog.py DUMP [--ram-base ADDR]
 
 For runs where the console prints nothing. dm2q-emu --ram-dump writes guest RAM linearly from
---ram-base (default 0x64000000, the emulator's RAM base). Three sources, each printed if found:
+--ram-base (default 0x80000000, the emulator's RAM base). Three sources, each printed if found:
   1. the printk ring of a 5.4 kernel (struct printk_log records), found from the
      "Booting Linux on physical CPU" record and walked forward;
   2. the pstore/ramoops console zone the M52 devicetree reserves at 0xF0B00000 (1 MiB, console
@@ -79,7 +79,7 @@ def ramoops_zones(window):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dump")
-    parser.add_argument("--ram-base", type=lambda text: int(text, 0), default=0x64000000)
+    parser.add_argument("--ram-base", type=lambda text: int(text, 0), default=0x80000000)
     arguments = parser.parse_args()
 
     with open(arguments.dump, "rb") as dump:

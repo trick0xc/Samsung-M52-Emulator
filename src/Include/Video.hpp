@@ -131,8 +131,14 @@ namespace Video
     static constexpr Types::U32 REPLY_WORDS = HFI_HEADER_WORDS + HFI_PACKET_WORDS;
     static constexpr Types::U32 MAX_PACKETS_PER_HEADER = 64u;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // qcom,vidc/non_secure_cb: 0x2180, mask 0x20, for everything that is not secure.
+    static constexpr Types::U32 NON_SECURE_STREAM_ID = 0x2180u;
+    static constexpr Types::U32 NON_SECURE_PIXEL_STREAM_ID = 0x2180u;
+#else
     static constexpr Types::U32 NON_SECURE_STREAM_ID = 0x1940u;
     static constexpr Types::U32 NON_SECURE_PIXEL_STREAM_ID = 0x1947u;
+#endif
     static constexpr Types::U32 EVA_NON_SECURE_STREAM_ID = 0x1920u;
 
     static constexpr Types::U32 EVA_PACKET_WORD_SIZE = 0u;

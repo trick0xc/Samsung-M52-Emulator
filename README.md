@@ -55,7 +55,7 @@ To build the .exe yourself, use an MSYS2 UCRT64 shell with the packages listed u
 [Get dm2q-emu.exe](#get-dm2q-emuexe):
 
 ```sh
-DM2Q_BUILD_DIR=build-windows-m52 sh tools/windows/build.sh -DDM2Q_SOC=yupik
+sh tools/windows/build.sh
 ```
 
 `tools/windows/build-pgo.sh` makes a faster one, trained on the M52's own boot.
@@ -206,7 +206,7 @@ To build it yourself instead, install [MSYS2](https://www.msys2.org) and, in its
 
 ```sh
 pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
-sh tools/windows/build.sh
+DM2Q_BUILD_DIR=build-windows sh tools/windows/build.sh -DDM2Q_SOC=kalama
 ```
 
 MSVC is not supported. To cross-compile from Linux, use

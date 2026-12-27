@@ -38,6 +38,18 @@ namespace Qca6490
     static constexpr Types::U16 NVM_TAG_UART_BAUD = 0x11;
     static constexpr Types::U16 NVM_TAG_SIBS = 0x1B;
 
+#if defined(DM2Q_SOC_YUPIK)
+    // The WCN6750 ("Moselle" 1.1) of the M52. The three numbers are what its Bluetooth HAL calls MOSELLE_VER_1_1
+    // (android.hardware.bluetooth@1.0-impl-qti.so); it then loads msbtfw11.mbn and, as on the phone, the NVM without a board
+    // suffix. The label is the phone's vendor.bluetooth_fw_ver.
+    static constexpr Types::U32 PRODUCT_ID = 0x00000015;
+    static constexpr Types::U16 ROM_VERSION = 0x0101;
+    static constexpr Types::U32 SOC_ID = 0x40140110;
+    static constexpr Types::U16 PATCHED_VERSION = 0x0440;
+    static constexpr Types::U8 BOARD_ID_MSB = 0x00;
+    static constexpr Types::U8 BOARD_ID_LSB = 0x00;
+    static constexpr const char* BUILD_LABEL = "BTFW.MOSELLE_C.1.1.0-00440-MSL_PATCHZ-1.45669.4";
+#else
     static constexpr Types::U32 PRODUCT_ID = 0x00000013;
     static constexpr Types::U16 ROM_VERSION = 0x0201;
     static constexpr Types::U32 SOC_ID = 0x400C0210;
@@ -45,6 +57,7 @@ namespace Qca6490
     static constexpr Types::U8 BOARD_ID_MSB = 0x00;
     static constexpr Types::U8 BOARD_ID_LSB = 0x9A;
     static constexpr const char* BUILD_LABEL = "BTFW.HSP.2.1.0-00589-PATCHZ-1";
+#endif
     static constexpr Types::U8 BAUD_3M2_INDEX = 0x11;
     static constexpr Types::U8 BAUD_EVENT_SUBCODE = 0x92;
 

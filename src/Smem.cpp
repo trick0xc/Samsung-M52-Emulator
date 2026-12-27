@@ -325,7 +325,8 @@ static void SeedGlobalPartition()
     const Types::U32 minidumpData = minidumpEntry + Smem::PRIVATE_ENTRY_BYTES;
     const Types::U32 qmpEntry = minidumpData + Smem::MINIDUMP_BYTES;
     const Types::U32 qmpData = Smem::QMP_TME_DATA_OFFSET;
-    Types::U32 freeUncached = qmpData + Smem::QMP_TME_BYTES;
+    // The SM7325 has no trust management engine, so no mailbox for it.
+    Types::U32 freeUncached = SocMap::SM8550_ONLY_BLOCKS_PRESENT ? qmpData + Smem::QMP_TME_BYTES : qmpEntry;
 
     WriteMagic(partition, "$PRT");
     Smem::WriteHalf(partition + PART_OFFSET_HOST0, Smem::GLOBAL_HOST);
@@ -340,10 +341,13 @@ static void SeedGlobalPartition()
     WriteEntryHeader(partition + minidumpEntry, Smem::ITEM_MINIDUMP, Smem::MINIDUMP_BYTES);
     SeedMinidump(partition + minidumpData);
 
-    WriteEntryHeader(partition + qmpEntry, Smem::ITEM_QMP_TME, Smem::QMP_TME_BYTES);
-    SeedQmpTme(partition + qmpData);
+    if (SocMap::SM8550_ONLY_BLOCKS_PRESENT)
+    {
+        WriteEntryHeader(partition + qmpEntry, Smem::ITEM_QMP_TME, Smem::QMP_TME_BYTES);
+        SeedQmpTme(partition + qmpData);
+    }
 
-    // The bootloader's Samsung items, appended after QMP-TME with honest sizes in their entries; the
+    // The bootloader's Samsung items, appended after the others with honest sizes in their entries; the
     // uncached free pointer moves past them so later allocations (SMP2P) land after.
     if (Smem::SAMSUNG_VENDOR_ITEMS)
     {

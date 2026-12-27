@@ -13,11 +13,18 @@ static constexpr Types::U32 GDSC_POWER_UP_COMPLETE = 1u << 16;
 static constexpr Types::U32 GDSC_POWER_DOWN_COMPLETE = 1u << 15;
 static constexpr Types::U32 GDSC_SW_COLLAPSE = 1u << 0;
 
+#if defined(DM2Q_SOC_YUPIK)
+// qcom_llcc_probe in the M52's Image reads 0x3000c and takes the bank count from bits 31:28. Two banks: the register
+// window of the devicetree ends after the second.
+static constexpr Types::U64 LLCC_COMMON_STATUS0_OFFSET = 0x3000CULL;
+static constexpr Types::U32 LLCC_COMMON_STATUS0_VALUE = 0x20000000u;
+#else
 static constexpr Types::U64 TCSR_USB_DYN_VALUE = 0xFULL;
 static constexpr Types::U64 TCSR_SOC_HW_VERSION_VALUE = 0xA0030200ULL;
 
 static constexpr Types::U64 LLCC_COMMON_STATUS0_OFFSET = 0x3400CULL;
 static constexpr Types::U32 LLCC_COMMON_STATUS0_VALUE = 0x40000000u;
+#endif
 
 static constexpr Types::U32 CAM_CPAS_CAMERA_VERSION_780 = 0x00070800u;
 static constexpr Types::U32 CAM_CPAS_VERSION_100 = 0x10000000u;
@@ -110,6 +117,10 @@ struct GdscBlock
     bool collapsed;
 };
 
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U32 LLCC_BASE_SEED_COUNT = 1;
+static constexpr std::array<SeedEntry, LLCC_BASE_SEED_COUNT> LLCC_BASE_SEEDS = {{ { LLCC_COMMON_STATUS0_OFFSET, LLCC_COMMON_STATUS0_VALUE } }};
+#else
 static constexpr Types::U32 LLCC_BANK_COUNT = 4;
 static constexpr Types::U64 LLCC_BANK_STRIDE = 0x200000ULL;
 static constexpr Types::U64 LLCC_LCP_STATUS_OFFSET = 0xB0050ULL;
@@ -136,6 +147,7 @@ static constexpr std::array<SeedEntry, LLCC_BASE_SEED_COUNT> BuildLlccBaseSeeds(
 }
 
 static constexpr std::array<SeedEntry, LLCC_BASE_SEED_COUNT> LLCC_BASE_SEEDS = BuildLlccBaseSeeds();
+#endif
 
 static const SeedEntry CAM_CPAS_TOP_SEEDS[] =
 {
@@ -145,12 +157,14 @@ static const SeedEntry CAM_CPAS_TOP_SEEDS[] =
     { 0x60ULL, CAM_CPAS_QCHANNEL_ACCEPTED },
 };
 
+#if !defined(DM2Q_SOC_YUPIK)
 static const OverrideEntry QTB_OVERRIDES[] =
 {
     { 0x418ULL, OverrideKind::Fixed, 1ULL },
     { 0x450ULL, OverrideKind::Fixed, 1ULL },
     { 0x458ULL, OverrideKind::AndNot, 1ULL },
 };
+#endif
 
 static const OverrideEntry QCE_BAM_OVERRIDES[] =
 {
@@ -177,10 +191,12 @@ static const FixedEntry GPU_RSCC_ENTRIES[] =
     { 0x404ULL, 0ULL },
 };
 
+#if !defined(DM2Q_SOC_YUPIK)
 static const FixedEntry BOOT_DEBUG_INFO_MODE_ENTRIES[] =
 {
     { 0x0ULL, 1ULL },
 };
+#endif
 
 static constexpr Types::GuestPhys IMEM_BASE = 0x146AA000ULL;
 static constexpr Types::U64 IMEM_SIZE = SocMap::TZ_LOG_BASE - IMEM_BASE;
@@ -189,39 +205,55 @@ static const StorageSpec STORAGE_SPECS[] =
 {
     { "IMEM", IMEM_BASE, IMEM_SIZE, nullptr, 0, nullptr, 0 },
     { "CNOC_MAIN", SocMap::CNOC_MAIN_BASE, SocMap::CNOC_MAIN_SIZE, nullptr, 0, nullptr, 0 },
+#if !defined(DM2Q_SOC_YUPIK)
     { "CONFIG_NOC", SocMap::CONFIG_NOC_BASE, SocMap::CONFIG_NOC_SIZE, nullptr, 0, nullptr, 0 },
+#endif
     { "SYSTEM_NOC", SocMap::SYSTEM_NOC_BASE, SocMap::SYSTEM_NOC_SIZE, nullptr, 0, nullptr, 0 },
+#if !defined(DM2Q_SOC_YUPIK)
     { "PCIE_NOC", SocMap::PCIE_NOC_BASE, SocMap::PCIE_NOC_SIZE, nullptr, 0, nullptr, 0 },
+#endif
     { "AGGRE1_NOC", SocMap::AGGRE1_NOC_BASE, SocMap::AGGRE1_NOC_SIZE, nullptr, 0, nullptr, 0 },
     { "AGGRE2_NOC", SocMap::AGGRE2_NOC_BASE, SocMap::AGGRE2_NOC_SIZE, nullptr, 0, nullptr, 0 },
     { "MMSS_NOC", SocMap::MMSS_NOC_BASE, SocMap::MMSS_NOC_SIZE, nullptr, 0, nullptr, 0 },
+#if !defined(DM2Q_SOC_YUPIK)
     { "LPASS_LPIAON_NOC", SocMap::LPASS_LPIAON_NOC_BASE, SocMap::LPASS_LPIAON_NOC_SIZE, nullptr, 0, nullptr, 0 },
     { "LPASS_LPICX_NOC", SocMap::LPASS_LPICX_NOC_BASE, SocMap::LPASS_LPICX_NOC_SIZE, nullptr, 0, nullptr, 0 },
+#endif
     { "LPASS_AG_NOC", SocMap::LPASS_AG_NOC_BASE, SocMap::LPASS_AG_NOC_SIZE, nullptr, 0, nullptr, 0 },
     { "GEM_NOC", SocMap::GEM_NOC_BASE, SocMap::GEM_NOC_SIZE, nullptr, 0, nullptr, 0 },
     { "NSP_NOC", SocMap::NSP_NOC_BASE, SocMap::NSP_NOC_SIZE, nullptr, 0, nullptr, 0 },
     { "BWMON_DDR", SocMap::BWMON_DDR_BASE, SocMap::BWMON_DDR_SIZE, nullptr, 0, nullptr, 0 },
     { "LLCC_PMU", SocMap::LLCC_PMU_BASE, SocMap::LLCC_PMU_SIZE, nullptr, 0, nullptr, 0 },
     { "BWMON_LLCC", SocMap::BWMON_LLCC_BASE, SocMap::BWMON_LLCC_SIZE, nullptr, 0, nullptr, 0 },
+#if defined(DM2Q_SOC_YUPIK)
+    { "BWMON_SNOOP_L3", SocMap::BWMON_SNOOP_L3_BASE, SocMap::BWMON_SNOOP_L3_SIZE, nullptr, 0, nullptr, 0 },
+    { "DC_NOC", SocMap::DC_NOC_BASE, SocMap::DC_NOC_SIZE, nullptr, 0, nullptr, 0 },
+#endif
     { "LLCC_BASE", SocMap::LLCC_BASE_BASE, SocMap::LLCC_BASE_SIZE, LLCC_BASE_SEEDS.data(), LLCC_BASE_SEED_COUNT, nullptr, 0 },
     { "RIMPS", SocMap::RIMPS_BASE, SocMap::RIMPS_SIZE, nullptr, 0, nullptr, 0 },
     { "PDC_SPI_CONFIG", SocMap::PDC_SPI_CONFIG_BASE, SocMap::PDC_SPI_CONFIG_SIZE, nullptr, 0, nullptr, 0 },
     { "L3_DCVS_TBL", SocMap::L3_DCVS_TBL_BASE, SocMap::L3_DCVS_TBL_SIZE, nullptr, 0, nullptr, 0 },
     { "CAM_CPAS_TOP", SocMap::CAM_CPAS_TOP_BASE, SocMap::CAM_CPAS_TOP_SIZE, CAM_CPAS_TOP_SEEDS, 4, nullptr, 0 },
     { "CAM_CAMNOC", SocMap::CAM_CAMNOC_BASE, SocMap::CAM_CAMNOC_SIZE, nullptr, 0, nullptr, 0 },
+#if !defined(DM2Q_SOC_YUPIK)
     { "CAM_RPMH", SocMap::CAM_RPMH_BASE, SocMap::CAM_RPMH_SIZE, nullptr, 0, nullptr, 0 },
+#endif
     { "EUSB2_PHY", SocMap::EUSB2_PHY_BASE, SocMap::EUSB2_PHY_SIZE, nullptr, 0, nullptr, 0 },
     { "EUSB2_EUD_ENABLE", SocMap::EUSB2_EUD_ENABLE_BASE, SocMap::EUSB2_EUD_ENABLE_SIZE, nullptr, 0, nullptr, 0 },
+#if !defined(DM2Q_SOC_YUPIK)
     { "EUSB2_EUD_DETECT", SocMap::EUSB2_EUD_DETECT_BASE, SocMap::EUSB2_EUD_DETECT_SIZE, nullptr, 0, nullptr, 0 },
+#endif
 #if !defined(DM2Q_SOC_YUPIK)
     { "KGSL_QTB", SocMap::KGSL_QTB_BASE, SocMap::KGSL_QTB_SIZE, nullptr, 0, QTB_OVERRIDES, 3 },
     { "KGSL_QTB_DEBUG", SocMap::KGSL_QTB_DEBUG_BASE, SocMap::KGSL_QTB_DEBUG_SIZE, nullptr, 0, QTB_OVERRIDES, 3 },
 #endif
     { "QCE_BAM", SocMap::QCE_BAM_BASE, SocMap::QCE_BAM_SIZE, nullptr, 0, QCE_BAM_OVERRIDES, 9 },
+#if !defined(DM2Q_SOC_YUPIK)
     { "APSS_SEC_CFG", SocMap::APSS_SEC_CFG_BASE, SocMap::APSS_SEC_CFG_SIZE, nullptr, 0, nullptr, 0 },
     { "VSENSE_SYSTEM", SocMap::VSENSE_SYSTEM_BASE, SocMap::VSENSE_SYSTEM_SIZE, nullptr, 0, nullptr, 0 },
     { "VSENSE_LPASS", SocMap::VSENSE_LPASS_BASE, SocMap::VSENSE_LPASS_SIZE, nullptr, 0, nullptr, 0 },
     { "CPUCP_CONTROL", SocMap::CPUCP_CONTROL_BASE, SocMap::CPUCP_CONTROL_SIZE, nullptr, 0, nullptr, 0 },
+#endif
 };
 
 static const FixedSpec FIXED_SPECS[] =
@@ -230,10 +262,34 @@ static const FixedSpec FIXED_SPECS[] =
     { "GPU_RSCC", SocMap::GPU_RSCC_BASE, SocMap::GPU_RSCC_SIZE, GPU_RSCC_ENTRIES, 2, 1ULL },
     { "GPU_CX_DBGC", SocMap::GPU_CX_DBGC_BASE, SocMap::GPU_CX_DBGC_SIZE, nullptr, 0, 0ULL },
     { "GPU_CX_MISC", SocMap::GPU_CX_MISC_BASE, SocMap::GPU_CX_MISC_SIZE, nullptr, 0, 0ULL },
+#if !defined(DM2Q_SOC_YUPIK)
     { "BOOT_DEBUG_INFO_MODE", SocMap::BOOT_DEBUG_INFO_MODE_BASE, SocMap::BOOT_DEBUG_INFO_MODE_SIZE, BOOT_DEBUG_INFO_MODE_ENTRIES, 1,
       0ULL },
+#endif
 };
 
+#if defined(DM2Q_SOC_YUPIK)
+// The enabled qcom,gdsc nodes of the M52's devicetree. The two of the GPU are the GPU clock controller's own.
+static const OverlaySpec OVERLAY_SPECS[] =
+{
+    { "GDSC_GCC_UFS_PHY", 0x00177004ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_GCC_USB30_PRIM", 0x0010F004ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_MMNOC_TBU_HF0", 0x0017D050ULL, 0x4ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_MMNOC_TBU_SF0", 0x0017D054ULL, 0x4ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_MMNOC_TBU_HF1", 0x0017D058ULL, 0x4ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_TURING_TBU0", 0x0017D05CULL, 0x4ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_TURING_TBU1", 0x0017D060ULL, 0x4ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_CAM_CC_BPS", 0x0AD07004ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_CAM_CC_IPE_0", 0x0AD08004ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_CAM_CC_IFE_0", 0x0AD0A004ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_CAM_CC_IFE_1", 0x0AD0B004ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_CAM_CC_IFE_2", 0x0AD0B070ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_CAM_CC_TITAN_TOP", 0x0AD0C194ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_VIDEO_CC_MVSC", 0x0AAF2004ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_VIDEO_CC_MVS0", 0x0AAF3004ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+    { "GDSC_DISP_CC_MDSS_CORE", 0x0AF01004ULL, 0x8ULL, OverlayKind::Gdsc, 0ULL },
+};
+#else
 static const OverlaySpec GDSC_TOP_LEVEL_SPECS[] =
 {
     { "GDSC_CAM_CC_CAMSS_TOP", SocMap::GDSC_CAM_CC_CAMSS_TOP_BASE, SocMap::GDSC_CAM_CC_CAMSS_TOP_SIZE, OverlayKind::Gdsc, 0ULL },
@@ -269,18 +325,24 @@ static const OverlaySpec OVERLAY_SPECS[] =
     { "TCSR_SOC_HW_VERSION", SocMap::TCSR_SOC_HW_VERSION_BASE, SocMap::TCSR_SOC_HW_VERSION_SIZE, OverlayKind::FixedValue,
       TCSR_SOC_HW_VERSION_VALUE },
 };
+#endif
 
 static constexpr Types::U32 STORAGE_COUNT = static_cast<Types::U32>(sizeof(STORAGE_SPECS) / sizeof(STORAGE_SPECS[0]));
 static constexpr Types::U32 FIXED_COUNT = static_cast<Types::U32>(sizeof(FIXED_SPECS) / sizeof(FIXED_SPECS[0]));
 static constexpr Types::U32 OVERLAY_COUNT = static_cast<Types::U32>(sizeof(OVERLAY_SPECS) / sizeof(OVERLAY_SPECS[0]));
+#if defined(DM2Q_SOC_YUPIK)
+static constexpr Types::U32 GDSC_TOP_LEVEL_COUNT = 0u;
+static const OverlaySpec* const GDSC_TOP_LEVEL_SPECS = nullptr;
+#else
 static constexpr Types::U32 GDSC_TOP_LEVEL_COUNT = static_cast<Types::U32>(sizeof(GDSC_TOP_LEVEL_SPECS) / sizeof(GDSC_TOP_LEVEL_SPECS[0]));
+#endif
 static constexpr Types::U32 SKIPPED_COUNT = 0u;
 static constexpr Types::U32 TOTAL_REGION_COUNT = STORAGE_COUNT + FIXED_COUNT + GDSC_TOP_LEVEL_COUNT;
 
 static StorageBlock storageBlocks[STORAGE_COUNT];
 static FixedBlock fixedBlocks[FIXED_COUNT];
 static GdscBlock overlayGdscBlocks[OVERLAY_COUNT];
-static GdscBlock topLevelGdscBlocks[GDSC_TOP_LEVEL_COUNT];
+static GdscBlock topLevelGdscBlocks[GDSC_TOP_LEVEL_COUNT + 1u]; // never empty
 static bool registered;
 
 static Types::U64 AccessWidth(Types::AccessSize size);

@@ -13,10 +13,18 @@ struct RefgenBlock
 
 static const Types::GuestPhys INSTANCE_BASES[Refgen::INSTANCE_COUNT] =
 {
+#if defined(DM2Q_SOC_YUPIK)
+    SocMap::REFGEN2_BASE
+#else
     SocMap::REFGEN0_BASE, SocMap::REFGEN1_BASE, SocMap::REFGEN2_BASE
+#endif
 };
 
+#if defined(DM2Q_SOC_YUPIK)
+static const char* const INSTANCE_NAMES[Refgen::INSTANCE_COUNT] = { "refgen" };
+#else
 static const char* const INSTANCE_NAMES[Refgen::INSTANCE_COUNT] = { "refgen0", "refgen1", "refgen2" };
+#endif
 
 static RefgenBlock blocks[Refgen::INSTANCE_COUNT];
 static Types::U32 registeredCount = 0;

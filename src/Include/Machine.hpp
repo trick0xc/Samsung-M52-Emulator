@@ -135,7 +135,17 @@ namespace Machine
 
     using SliceHook = bool (*)(void* context, Types::U32 coreIndex);
 
-    static constexpr Types::U64 SM8550_RAM_BASE = 0x64000000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    // Read on the M52 (/proc/iomem and /memory): RAM starts at 0x80000000, below the kernel lie the firmware's reserved
+    // regions, and the kernel sits 512 MiB in, in the free block from 0xa0002000 to 0xb0100000. It has no other bank.
+    static constexpr Types::U64 DEFAULT_RAM_BASE = 0x80000000ULL;
+    static constexpr Types::U64 KERNEL_OFFSET = 0x20000000ULL;
+    static constexpr bool SEC_DEBUG_RAM_PRESENT = false;
+#else
+    static constexpr Types::U64 DEFAULT_RAM_BASE = 0x64000000ULL;
+    static constexpr Types::U64 KERNEL_OFFSET = 0ULL;
+    static constexpr bool SEC_DEBUG_RAM_PRESENT = true;
+#endif
     static constexpr Types::U64 DEFAULT_RAM_SIZE = 8ULL * 1024ULL * 1024ULL * 1024ULL;
     static constexpr Types::U64 SEC_DEBUG_RAM_BASE = 0x880000000ULL;
     static constexpr Types::U64 SEC_DEBUG_RAM_SIZE = 0x0C000000ULL;

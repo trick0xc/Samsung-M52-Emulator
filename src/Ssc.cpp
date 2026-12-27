@@ -108,20 +108,30 @@ namespace
         Types::U32 fifoSize;
     };
 
+#if defined(DM2Q_SOC_YUPIK)
+    // The M52's parts, from its firmware's vendor/etc/sensors/config: the motion sensor is
+    // another one, and there is no barometer.
+    constexpr const char* MOTION_PART = "lsm6dsm";
+#else
+    constexpr const char* MOTION_PART = "lsm6dsv";
+#endif
+
     const SensorInfo SENSORS[] = {
-        { "accel", "lsm6dsv", "STMicro", "sns_accel.proto", Kind::Accel, STREAM_STREAMING, true,
+        { "accel", MOTION_PART, "STMicro", "sns_accel.proto", Kind::Accel, STREAM_STREAMING, true,
           { 12.5f, 25.0f, 50.0f, 100.0f, 200.0f, 400.0f }, 6, -78.4532f, 78.4532f, 0.0023942f, 180, 3000 },
-        { "gyro", "lsm6dsv", "STMicro", "sns_gyro.proto", Kind::Gyro, STREAM_STREAMING, true,
+        { "gyro", MOTION_PART, "STMicro", "sns_gyro.proto", Kind::Gyro, STREAM_STREAMING, true,
           { 12.5f, 25.0f, 50.0f, 100.0f, 200.0f, 400.0f }, 6, -34.906586f, 34.906586f, 0.0012217f, 550, 3000 },
         { "mag", "ak0991x", "AKM", "sns_mag.proto", Kind::Mag, STREAM_STREAMING, true,
           { 10.0f, 20.0f, 50.0f, 100.0f }, 4, -4912.0f, 4912.0f, 0.15f, 1100, 0 },
+#if !defined(DM2Q_SOC_YUPIK)
         { "pressure", "lps22hh", "STMicro", "sns_pressure.proto", Kind::Pressure, STREAM_STREAMING, true,
           { 1.0f, 10.0f, 25.0f, 50.0f }, 4, 260.0f, 1260.0f, 0.0002f, 12, 0 },
+#endif
         { "ambient_light", "stk3a9x", "Sitronix", "sns_ambient_light.proto", Kind::Light, STREAM_ON_CHANGE,
           true, {}, 0, 0.0f, 60000.0f, 1.0f, 100, 0 },
         { "proximity", "stk3a9x", "Sitronix", "sns_proximity.proto", Kind::Proximity, STREAM_ON_CHANGE, true,
           {}, 0, 0.0f, 5.0f, 5.0f, 100, 0 },
-        { "sensor_temperature", "lsm6dsv", "STMicro", "sns_sensor_temperature.proto", Kind::Temperature,
+        { "sensor_temperature", MOTION_PART, "STMicro", "sns_sensor_temperature.proto", Kind::Temperature,
           STREAM_STREAMING, true, { 1.0f, 5.0f, 10.0f }, 3, -40.0f, 85.0f, 0.004f, 10, 0 },
         { "accel_cal", "Accel Calibration", "QTI", "sns_cal.proto", Kind::Calibration, STREAM_ON_CHANGE, false,
           {}, 0, 0.0f, 0.0f, 0.0f, 0, 0 },

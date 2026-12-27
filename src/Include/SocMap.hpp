@@ -65,7 +65,11 @@ namespace SocMap
     inline constexpr std::uint32_t TSENS1_SENSORS = 16u;
     inline constexpr std::uint32_t TSENS2_SENSORS = 9u;
 
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint64_t RAM_MAIN_BASE = 0x80000000ULL;
+#else
     inline constexpr std::uint64_t RAM_MAIN_BASE = 0x64000000ULL;
+#endif
     inline constexpr std::uint64_t RAM_MAIN_SIZE = 0x200000000ULL;
     inline constexpr std::uint64_t RAM_SEC_DEBUG_BASE = 0x880000000ULL;
     inline constexpr std::uint64_t RAM_SEC_DEBUG_SIZE = 0xC000000ULL;
@@ -114,8 +118,13 @@ namespace SocMap
     inline constexpr std::uint64_t GPUCC_SIZE = 0xE000ULL;
     inline constexpr std::uint64_t VIDEOCC_BASE = 0x0AAF0000ULL;
     inline constexpr std::uint64_t VIDEOCC_SIZE = 0x10000ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint64_t CAMCC_BASE = 0x0AD00000ULL;
+    inline constexpr std::uint64_t CAMCC_SIZE = 0x10000ULL;
+#else
     inline constexpr std::uint64_t CAMCC_BASE = 0x0ADE0000ULL;
     inline constexpr std::uint64_t CAMCC_SIZE = 0x20000ULL;
+#endif
     inline constexpr std::uint64_t DISPCC_BASE = 0x0AF00000ULL;
     inline constexpr std::uint64_t DISPCC_SIZE = 0x20000ULL;
 
@@ -180,12 +189,40 @@ namespace SocMap
     inline constexpr std::uint64_t AGGRE1_NOC_SIZE = 0x14400ULL;
     inline constexpr std::uint64_t AGGRE2_NOC_BASE = 0x01700000ULL;
     inline constexpr std::uint64_t AGGRE2_NOC_SIZE = 0x1E400ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint64_t MMSS_NOC_BASE = 0x01740000ULL;
+    inline constexpr std::uint64_t MMSS_NOC_SIZE = 0x1E080ULL;
+#else
     inline constexpr std::uint64_t MMSS_NOC_BASE = 0x01780000ULL;
     inline constexpr std::uint64_t MMSS_NOC_SIZE = 0x5B800ULL;
+#endif
     inline constexpr std::uint64_t LPASS_LPIAON_NOC_BASE = 0x07400000ULL;
     inline constexpr std::uint64_t LPASS_LPIAON_NOC_SIZE = 0x19080ULL;
     inline constexpr std::uint64_t LPASS_LPICX_NOC_BASE = 0x07430000ULL;
     inline constexpr std::uint64_t LPASS_LPICX_NOC_SIZE = 0x3A200ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 devicetree. The two LLCC banks are 0x80000 apart, with the broadcast window after them.
+    inline constexpr std::uint64_t LPASS_AG_NOC_BASE = 0x03C40000ULL;
+    inline constexpr std::uint64_t LPASS_AG_NOC_SIZE = 0xF080ULL;
+    inline constexpr std::uint64_t DC_NOC_BASE = 0x090E0000ULL;
+    inline constexpr std::uint64_t DC_NOC_SIZE = 0x5080ULL;
+    inline constexpr std::uint64_t GEM_NOC_BASE = 0x09100000ULL;
+    inline constexpr std::uint64_t GEM_NOC_SIZE = 0xE2200ULL;
+    inline constexpr std::uint64_t NSP_NOC_BASE = 0x0A0C0000ULL;
+    inline constexpr std::uint64_t NSP_NOC_SIZE = 0x10000ULL;
+    inline constexpr std::uint64_t BWMON_DDR_BASE = 0x09091000ULL;
+    inline constexpr std::uint64_t BWMON_DDR_SIZE = 0x1000ULL;
+    inline constexpr std::uint64_t LLCC_PMU_BASE = 0x09095000ULL;
+    inline constexpr std::uint64_t LLCC_PMU_SIZE = 0x300ULL;
+    inline constexpr std::uint64_t BWMON_LLCC_BASE = 0x090B6300ULL;
+    inline constexpr std::uint64_t BWMON_LLCC_SIZE = 0x400ULL;
+    inline constexpr std::uint64_t BWMON_SNOOP_L3_BASE = 0x090B9000ULL;
+    inline constexpr std::uint64_t BWMON_SNOOP_L3_SIZE = 0x400ULL;
+    inline constexpr std::uint64_t LLCC_BASE_BASE = 0x09200000ULL;
+    inline constexpr std::uint64_t LLCC_BASE_SIZE = 0xD0000ULL;
+    inline constexpr std::uint64_t LLCC_BROADCAST_BASE = 0x09600000ULL;
+    inline constexpr std::uint64_t LLCC_BROADCAST_SIZE = 0x50000ULL;
+#else
     inline constexpr std::uint64_t LPASS_AG_NOC_BASE = 0x07E40000ULL;
     inline constexpr std::uint64_t LPASS_AG_NOC_SIZE = 0xE080ULL;
     inline constexpr std::uint64_t GEM_NOC_BASE = 0x24100000ULL;
@@ -202,6 +239,7 @@ namespace SocMap
     inline constexpr std::uint64_t LLCC_BASE_SIZE = 0x800000ULL;
     inline constexpr std::uint64_t LLCC_BROADCAST_BASE = 0x25800000ULL;
     inline constexpr std::uint64_t LLCC_BROADCAST_SIZE = 0x200000ULL;
+#endif
     inline constexpr std::uint64_t LLCC_BROADCAST_AND_BASE = 0x25A00000ULL;
     inline constexpr std::uint64_t LLCC_BROADCAST_AND_SIZE = 0x30000ULL;
 
@@ -220,6 +258,17 @@ namespace SocMap
     inline constexpr std::uint64_t I2C_SE15_BASE = 0x0089C000ULL;
     inline constexpr std::uint64_t I2C_SE15_SIZE = 0x4000ULL;
     inline constexpr std::int32_t I2C_SE15_IRQ = 462;
+#if defined(DM2Q_SOC_YUPIK)
+    // The M52's Bluetooth UART, /soc/qcom,qup_uart@99c000 (SPI 608, wake-up on gpio 31, behind the qupv3_0 wrapper), and
+    // the gpios of /soc/bt_wcn6750.
+    inline constexpr std::uint64_t HSUART_SE14_BASE = 0x0099C000ULL;
+    inline constexpr std::uint64_t HSUART_SE14_SIZE = 0x4000ULL;
+    inline constexpr std::int32_t HSUART_SE14_IRQ = 608;
+    inline constexpr std::uint32_t HSUART_SE14_WAKE_GPIO = 31;
+    inline constexpr std::uint32_t QUPV3_2_STREAM_ID = 0x123;
+    inline constexpr std::uint32_t BT_EN_GPIO = 85;
+    inline constexpr std::uint32_t BT_SW_CTRL_GPIO = 86;
+#else
     inline constexpr std::uint64_t HSUART_SE14_BASE = 0x00898000ULL;
     inline constexpr std::uint64_t HSUART_SE14_SIZE = 0x4000ULL;
     inline constexpr std::int32_t HSUART_SE14_IRQ = 461;
@@ -227,6 +276,7 @@ namespace SocMap
     inline constexpr std::uint32_t QUPV3_2_STREAM_ID = 0x423;
     inline constexpr std::uint32_t BT_EN_GPIO = 81;
     inline constexpr std::uint32_t BT_SW_CTRL_GPIO = 82;
+#endif
     inline constexpr std::uint64_t I2C_HUB0_ALS_BASE = 0x00980000ULL;
     inline constexpr std::uint64_t I2C_HUB0_ALS_SIZE = 0x4000ULL;
     inline constexpr std::int32_t I2C_HUB0_ALS_IRQ = 464;
@@ -347,10 +397,21 @@ namespace SocMap
 #endif
     inline constexpr std::uint64_t APPS_RSC_SIZE = 0x30000ULL;
     inline constexpr std::int32_t APPS_RSC_IRQ = 5;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint64_t L3_DCVS_TBL_BASE = 0x18590100ULL;
+    inline constexpr std::uint64_t L3_DCVS_TBL_SIZE = 0xA0ULL;
+#else
     inline constexpr std::uint64_t L3_DCVS_TBL_BASE = 0x17D90100ULL;
     inline constexpr std::uint64_t L3_DCVS_TBL_SIZE = 0xA0ULL;
+#endif
     inline constexpr std::uint64_t AOSSCC_BASE = 0x0C2A0000ULL;
     inline constexpr std::uint64_t AOSSCC_SIZE = 0x10000ULL;
+    // Blocks of the SM8550 that the SM7325 does not have. The yupik board leaves their addresses unmapped, as on the phone.
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr bool SM8550_ONLY_BLOCKS_PRESENT = false;
+#else
+    inline constexpr bool SM8550_ONLY_BLOCKS_PRESENT = true;
+#endif
     // The SM8550 APSS clock controller. On yupik this address lies inside the GIC redistributors and
     // the M52 devicetree has no block there, so the yupik board does not have it.
 #if defined(DM2Q_SOC_YUPIK)
@@ -388,8 +449,14 @@ namespace SocMap
     inline constexpr std::uint64_t SLEEP_COUNTER_BASE = 0x0C221000ULL;
     inline constexpr std::uint64_t SLEEP_COUNTER_SIZE = 0x1000ULL;
     inline constexpr std::uint64_t SLEEP_COUNTER_HZ = 32768ULL;
+#if defined(DM2Q_SOC_YUPIK)
+    // M52 devicetree: qcom,cpufreq-hw, freq-domain0..2.
+    inline constexpr std::uint64_t EPSS_BASE = 0x18591000ULL;
+    inline constexpr std::uint64_t EPSS_SIZE = 0x3000ULL;
+#else
     inline constexpr std::uint64_t EPSS_BASE = 0x17D91000ULL;
     inline constexpr std::uint64_t EPSS_SIZE = 0x3000ULL;
+#endif
     inline constexpr std::uint64_t AOSS_QMP_BASE = 0x0C300000ULL;
     inline constexpr std::uint64_t AOSS_QMP_SIZE = 0x2000ULL;
     inline constexpr std::int32_t AOSS_QMP_IRQ = 389;
@@ -572,7 +639,11 @@ namespace SocMap
     inline constexpr std::uint64_t USB_DWC3_SIZE = 0x100000ULL;
     inline constexpr std::int32_t USB_DWC3_IRQ = 133;
     inline constexpr std::int32_t USB_PWR_EVENT_IRQ = 130;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint32_t USB_DWC3_STREAM_ID = 0xE0; // ssusb@a600000 iommus
+#else
     inline constexpr std::uint32_t USB_DWC3_STREAM_ID = 0x40;
+#endif
     inline constexpr std::uint64_t USB_EHCI_BASE = 0x0A800000ULL;
     inline constexpr std::uint64_t USB_EHCI_SIZE = 0x1000ULL;
     inline constexpr std::int32_t USB_EHCI_IRQ = 868;
@@ -592,10 +663,17 @@ namespace SocMap
     inline constexpr std::uint64_t CAM_RSC_BASE = 0x0ADD9000ULL;
     inline constexpr std::uint64_t CAM_RSC_SIZE = 0x3000ULL;
     inline constexpr std::int32_t CAM_RSC_IRQ = 370;
+#if defined(DM2Q_SOC_YUPIK)
+    inline constexpr std::uint64_t CAM_CPAS_TOP_BASE = 0x0AC40000ULL;
+    inline constexpr std::uint64_t CAM_CPAS_TOP_SIZE = 0x1000ULL;
+    inline constexpr std::uint64_t CAM_CAMNOC_BASE = 0x0AC9F000ULL;
+    inline constexpr std::uint64_t CAM_CAMNOC_SIZE = 0x10000ULL;
+#else
     inline constexpr std::uint64_t CAM_CPAS_TOP_BASE = 0x0AC13000ULL;
     inline constexpr std::uint64_t CAM_CPAS_TOP_SIZE = 0x1000ULL;
     inline constexpr std::uint64_t CAM_CAMNOC_BASE = 0x0AC19000ULL;
     inline constexpr std::uint64_t CAM_CAMNOC_SIZE = 0xA080ULL;
+#endif
     inline constexpr std::uint64_t CAM_RPMH_BASE = 0x0BBF0000ULL;
     inline constexpr std::uint64_t CAM_RPMH_SIZE = 0x1F00ULL;
 

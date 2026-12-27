@@ -392,9 +392,6 @@ Types::Status Touchscreen::Initialise()
 {
     Reset();
 
-    // The S23's controller owns this line, and the saved interrupt lines are kept by allocation order.
-    if (Irq::Allocate(Gic::SPI_BASE + SocMap::SPI_SE4_TOUCH_IRQ, "touch-spi") == Irq::INVALID_LINE) return Types::Status::OutOfMemory;
-
     Tlmm::SetInputIdle(SynapticsTcm::IRQ_GPIO, true);
     UpdateInterrupt();
     initialised = true;
