@@ -7,7 +7,11 @@
 
 namespace Camera
 {
-    static constexpr Types::U32 CDM_HW_VERSION_2_1 = 0x20010000u;
+#if defined(DM2Q_SOC_YUPIK)
+    static constexpr Types::U32 CDM_HW_VERSION = 0x10000000u; // cam170-cpas-cdm0
+#else
+    static constexpr Types::U32 CDM_HW_VERSION = 0x20010000u;
+#endif
 
     Types::Status Initialise();
     void Shutdown();

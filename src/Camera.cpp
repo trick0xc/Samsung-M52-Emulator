@@ -24,7 +24,11 @@ namespace
     constexpr Types::U32 CDM_IRQ_CONTEXT_STATUS = 0x2C;
     constexpr Types::U32 CDM_IRQ_CLEAR_CMD = 0x38;
     constexpr Types::U32 CDM_FIFO_STRIDE = 0x100;
+#if defined(DM2Q_SOC_YUPIK)
+    constexpr Types::U32 CDM_FIFO_COUNT = 1; // CDM 1.0; its first queue has the registers of the 2.1 one
+#else
     constexpr Types::U32 CDM_FIFO_COUNT = 4;
+#endif
     constexpr Types::U32 CDM_IRQ_CLEAR = 0x34;
     constexpr Types::U32 CDM_IRQ_STATUS = 0x44;
     constexpr Types::U32 CDM_IRQ_RESET_DONE = 1u << 0;
@@ -35,7 +39,12 @@ namespace
     constexpr Types::U32 CDM_BL_FIFO_STORE = 0x58;
     constexpr Types::U32 CDM_USR_DATA = 0x80;
     constexpr Types::U32 CDM_BL_LENGTH_MASK = 0xFFFFF;
+#if defined(DM2Q_SOC_YUPIK)
+    // msm_cam_smmu_cpas_cdm, then the image front end, the ICP and the JPEG blocks (devicetree of the M52).
+    constexpr Types::U32 CDM_STREAM_IDS[] = { 0x2040, 0x800, 0x2000, 0x20C0 };
+#else
     constexpr Types::U32 CDM_STREAM_IDS[] = { 0x800, 0x1860, 0x1800, 0x18A0 };
+#endif
     constexpr Types::U32 CDM_OFFSET_MASK = 0xFFFFFF;
     constexpr Types::GuestPhys CDM_REGISTER_WINDOW = 0x0AC62000ull;
     constexpr Types::U32 CDM_MAX_DEPTH = 4;
@@ -107,6 +116,46 @@ namespace
     constexpr Types::U32 IFE_WM_ENABLE = 1u << 0;
     constexpr Types::U32 IFE_WM_IMAGE_ADDRESS = 0x04;
     constexpr Types::U32 IFE_WM_ADDRESS_STATUS = 0x74;
+
+#if defined(DM2Q_SOC_YUPIK)
+    // The image front end of the M52: vfe165_160 and csid165_204 (the tables of those names in its camera.ko). Unlike the
+    // S23's, the start of frame, epoch and register update interrupts come from the IFE, not from the sensor decoder.
+    constexpr Types::U32 IFE165_HW_VERSION = 0x000;
+    constexpr Types::U32 IFE165_RESET_CMD = 0x018;
+    constexpr Types::U32 IFE165_TOP_CLEAR_CMD = 0x058;
+    constexpr Types::U32 IFE165_TOP_MASK_0 = 0x05C;
+    constexpr Types::U32 IFE165_TOP_CLEAR_0 = 0x064;
+    constexpr Types::U32 IFE165_TOP_STATUS_0 = 0x06C;
+    constexpr Types::U32 IFE165_REG_UPDATE_CMD = 0x4AC;
+    constexpr Types::U32 IFE165_BUS_MASK_0 = 0x2044;
+    constexpr Types::U32 IFE165_BUS_CLEAR_0 = 0x2050;
+    constexpr Types::U32 IFE165_BUS_STATUS_0 = 0x205C;
+    constexpr Types::U32 IFE165_BUS_CLEAR_CMD = 0x2068;
+    constexpr Types::U32 IFE165_BUS_STATUSES = 3;
+    constexpr Types::U32 IFE165_IRQ_SOF = 1u << 0;
+    constexpr Types::U32 IFE165_IRQ_EOF = 1u << 1;
+    constexpr Types::U32 IFE165_IRQ_EPOCH0 = 1u << 2;
+    constexpr Types::U32 IFE165_IRQ_REG_UPDATE = 0xFu << 4; // the pixel path, then the raw paths
+    constexpr Types::U32 IFE165_IRQ_BUS_WRITE = 1u << 9;
+    constexpr Types::U32 IFE165_IRQ_RESET_ACK = 1u << 31;
+    constexpr Types::U32 IFE165_WM_BASE = 0x2200;
+    constexpr Types::U32 IFE165_WM_STRIDE = 0x100;
+    constexpr Types::U32 IFE165_WM_COUNT = 23;
+    constexpr Types::U32 IFE165_WM_CONFIG = 0x08;
+    constexpr Types::U32 IFE165_BUS_COMP_DONE = 0x7E0u; // composite groups, from bit 5 up
+
+    constexpr Types::U32 CSID165_HW_VERSION = 0x00;
+    constexpr Types::U32 CSID165_HW_VERSION_VALUE = 0x10060050u;
+    constexpr Types::U32 CSID165_RESET_STROBES = 0x10;
+    constexpr Types::U32 CSID165_TOP_STATUS = 0x70;
+    constexpr Types::U32 CSID165_IRQ_CMD = 0x80;
+    constexpr Types::U32 CSID165_RX_STATUS = 0x20;
+    constexpr Types::U32 CSID165_RX_RESET_DONE = 1u << 27;
+    constexpr Types::U32 CSID165_PATH_RESET_DONE = 1u << 1;
+    // Status registers; mask, clear and set follow each one. The pixel path, the three raw paths and the phase detection one.
+    constexpr Types::U32 CSID165_PATH_STATUS[] = { 0x30, 0x40, 0x50, 0x60, 0xA0 };
+    constexpr Types::U32 CSID165_PATH_CONFIG[] = { 0x200, 0x300, 0x400, 0x500, 0x700 };
+#endif
 
     constexpr Types::U32 ICP_CSR_FW_VERSION = 0x24;
     constexpr Types::U32 ICP_CSR_INIT_REQUEST = 0x28;
@@ -189,7 +238,9 @@ namespace
         IcpCirq,
         Cci,
         Csid,
-        Ife
+        Ife,
+        Csid165,
+        Ife165
     };
 
     struct BlockSpec
@@ -203,12 +254,12 @@ namespace
 
     const BlockSpec BLOCKS[] = {
 #if defined(DM2Q_SOC_YUPIK)
-        // The M52's blocks (devicetree). Its image pipeline is another generation than the S23's, so the ISP, the sensor
-        // decoders and the ICP are plain registers until they are modelled.
+        // The M52's blocks (devicetree). Its image pipeline is another generation than the S23's, so the ICP is plain
+        // registers until it is modelled.
         { "cam_icp_qgic", 0x0AC00000ull, 0x6000, Kind::Generic, NO_INTERRUPT },
         { "cam_icp_sierra", 0x0AC10000ull, 0x8000, Kind::Generic, NO_INTERRUPT },
         { "cam_icp_csr", 0x0AC18000ull, 0x3000, Kind::Generic, NO_INTERRUPT },
-        { "cam_cpas_cdm0", 0x0AC48000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_cpas_cdm0", 0x0AC48000ull, 0x1000, Kind::Cdm, 461 },
         { "cam_cci0", 0x0AC4A000ull, 0x1000, Kind::Cci, 460 },
         { "cam_cci1", 0x0AC4B000ull, 0x1000, Kind::Cci, 271 },
         { "cam_jpeg_enc0", 0x0AC4E000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
@@ -216,19 +267,19 @@ namespace
         { "cam_lrme", 0x0AC6B000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
         { "cam_bps", 0x0AC6F000ull, 0x8000, Kind::Generic, NO_INTERRUPT },
         { "cam_ipe0", 0x0AC87000ull, 0xA000, Kind::Generic, NO_INTERRUPT },
-        { "cam_ife0", 0x0ACAF000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
-        { "cam_csid0", 0x0ACB3000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife0", 0x0ACAF000ull, 0x4000, Kind::Ife165, 465 },
+        { "cam_csid0", 0x0ACB3000ull, 0x1000, Kind::Csid165, 464 },
         { "cam_ife0_bus", 0x0ACB4000ull, 0x200, Kind::Generic, NO_INTERRUPT },
-        { "cam_ife1", 0x0ACB6000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
-        { "cam_csid1", 0x0ACBA000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife1", 0x0ACB6000ull, 0x4000, Kind::Ife165, 467 },
+        { "cam_csid1", 0x0ACBA000ull, 0x1000, Kind::Csid165, 466 },
         { "cam_ife1_bus", 0x0ACBB000ull, 0x200, Kind::Generic, NO_INTERRUPT },
-        { "cam_ife2", 0x0ACBD000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
-        { "cam_csid2", 0x0ACC1000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife2", 0x0ACBD000ull, 0x4000, Kind::Ife165, 641 },
+        { "cam_csid2", 0x0ACC1000ull, 0x1000, Kind::Csid165, 640 },
         { "cam_ife2_bus", 0x0ACC2000ull, 0x200, Kind::Generic, NO_INTERRUPT },
-        { "cam_ife_lite0", 0x0ACC4000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
-        { "cam_csid_lite0", 0x0ACC8000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
-        { "cam_ife_lite1", 0x0ACCB000ull, 0x4000, Kind::Generic, NO_INTERRUPT },
-        { "cam_csid_lite1", 0x0ACCF000ull, 0x1000, Kind::Generic, NO_INTERRUPT },
+        { "cam_ife_lite0", 0x0ACC4000ull, 0x4000, Kind::Ife165, 469 },
+        { "cam_csid_lite0", 0x0ACC8000ull, 0x1000, Kind::Csid165, 468 },
+        { "cam_ife_lite1", 0x0ACCB000ull, 0x4000, Kind::Ife165, 360 },
+        { "cam_csid_lite1", 0x0ACCF000ull, 0x1000, Kind::Csid165, 359 },
         { "cam_csiphy0", 0x0ACE0000ull, 0x2000, Kind::Generic, NO_INTERRUPT },
         { "cam_csiphy1", 0x0ACE2000ull, 0x2000, Kind::Generic, NO_INTERRUPT },
         { "cam_csiphy2", 0x0ACE4000ull, 0x2000, Kind::Generic, NO_INTERRUPT },
@@ -330,8 +381,11 @@ namespace
     {
         std::fill(block.registers.begin(), block.registers.end(), 0u);
 
-        if (block.spec->kind == Kind::Cdm) Word(block, CDM_HW_VERSION) = Camera::CDM_HW_VERSION_2_1;
+        if (block.spec->kind == Kind::Cdm) Word(block, CDM_HW_VERSION) = Camera::CDM_HW_VERSION;
         if (block.spec->kind == Kind::IcpCsr) Word(block, ICP_CSR_FW_VERSION) = ICP_FIRMWARE_VERSION;
+#if defined(DM2Q_SOC_YUPIK)
+        if (block.spec->kind == Kind::Csid165) Word(block, CSID165_HW_VERSION) = CSID165_HW_VERSION_VALUE;
+#endif
     }
 
     Block* FindBlock(Kind kind)
@@ -1148,6 +1202,67 @@ namespace
         csid.frameDue += FRAME_PERIOD_NANOS - FRAME_EOF_NANOS;
     }
 
+#if defined(DM2Q_SOC_YUPIK)
+    void Ife165Raise(Block& block, Types::U32 bits)
+    {
+        const Types::U32 raised = bits & Word(block, IFE165_TOP_MASK_0);
+
+        if (raised == 0) return;
+
+        Word(block, IFE165_TOP_STATUS_0) |= raised;
+        Raise(block);
+    }
+
+    void Ife165Write(Block& block, Types::U64 offset, Types::U32 value)
+    {
+        if (offset == IFE165_HW_VERSION) return;
+
+        Word(block, offset) = value;
+
+        if (offset == IFE165_RESET_CMD && value != 0) Ife165Raise(block, IFE165_IRQ_RESET_ACK);
+        if (offset == IFE165_REG_UPDATE_CMD) block.rupPending |= value;
+
+        if (offset == IFE165_TOP_CLEAR_CMD && value != 0)
+        {
+            Word(block, IFE165_TOP_STATUS_0) &= ~Word(block, IFE165_TOP_CLEAR_0);
+            Word(block, IFE165_TOP_STATUS_0 + 4) &= ~Word(block, IFE165_TOP_CLEAR_0 + 4);
+        }
+
+        if (offset == IFE165_BUS_CLEAR_CMD && value != 0)
+        {
+            for (Types::U32 index = 0; index < IFE165_BUS_STATUSES; ++index)
+            {
+                Word(block, IFE165_BUS_STATUS_0 + index * 4) &= ~Word(block, IFE165_BUS_CLEAR_0 + index * 4);
+            }
+        }
+    }
+
+    void Csid165Write(Block& block, Types::U64 offset, Types::U32 value)
+    {
+        if (offset == CSID165_HW_VERSION) return;
+
+        Word(block, offset) = value;
+
+        if (offset == CSID165_TOP_STATUS + 8) Word(block, CSID165_TOP_STATUS) &= ~value;
+        if (offset == CSID165_RX_STATUS + 8) Word(block, CSID165_RX_STATUS) &= ~value;
+
+        for (const Types::U32 status : CSID165_PATH_STATUS)
+        {
+            if (offset == status + 8) Word(block, status) &= ~value;
+        }
+
+        if (offset != CSID165_RESET_STROBES || value == 0) return;
+
+        Types::U32 pending = Word(block, CSID165_TOP_STATUS) |= 1u & Word(block, CSID165_TOP_STATUS + 4);
+
+        pending |= Word(block, CSID165_RX_STATUS) |= CSID165_RX_RESET_DONE & Word(block, CSID165_RX_STATUS + 4);
+
+        for (const Types::U32 status : CSID165_PATH_STATUS) pending |= Word(block, status) |= CSID165_PATH_RESET_DONE & Word(block, status + 4);
+
+        if (pending != 0) Raise(block);
+    }
+#endif
+
     Types::U64 BlockRead(void* context, Types::U64 offset, Types::AccessSize size, Types::Status& status)
     {
         std::lock_guard<std::recursive_mutex> guard(gLock);
@@ -1180,6 +1295,13 @@ namespace
             case Kind::Cci: CciWrite(block, aligned, word); return;
             case Kind::Csid: CsidWrite(block, aligned, word); return;
             case Kind::Ife: IfeWrite(block, aligned, word); return;
+#if defined(DM2Q_SOC_YUPIK)
+            case Kind::Csid165: Csid165Write(block, aligned, word); return;
+            case Kind::Ife165: Ife165Write(block, aligned, word); return;
+#else
+            case Kind::Csid165:
+            case Kind::Ife165:
+#endif
             case Kind::Generic: break;
         }
 

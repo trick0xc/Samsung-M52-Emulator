@@ -30,6 +30,11 @@ namespace GeniI2c
         { 0x00A94000ull, 0x166, "geni-i2c-a94000" },
     };
 
+    // Samsung S2MPB03 (s2mpb03_pmic@56): seven regulators, one byte register each from 0x03 up, voltage step in bits 5:0 and
+    // enable in bit 7 (the regulator table of s2mpb03.c in the M52's Image). They feed the camera sensors, and without them
+    // no sensor driver probes, so the kernel never brings up its camera request manager.
+    static constexpr Types::U32 CAMERA_PMIC_BUS = 0;
+    static constexpr Types::U8 S2MPB03_ADDRESS = 0x56;
     static constexpr Types::U32 SM5714_MFD_BUS = 2;
     static constexpr Types::U32 SM5714_USBPD_BUS = 3;
     static constexpr Types::U32 TOUCH_BUS = 5;
@@ -251,7 +256,9 @@ namespace GeniI2c
         // M52: touch controller (SynapticsTcm.hpp).
         SynapticsTcm,
         // M52: speaker amplifier.
-        Tfa9878
+        Tfa9878,
+        // M52: the regulators of the cameras.
+        S2mpb03
     };
 
     static constexpr Types::U32 CS40L26_DEVID_REG = 0x0000;

@@ -262,7 +262,8 @@ namespace
 
         if (part == static_cast<Types::U32>(GeniI2c::Part::Eusb2Repeater) ||
             part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Usbpd) ||
-            part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Charger) || part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Muic))
+            part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Charger) || part == static_cast<Types::U32>(GeniI2c::Part::Sm5714Muic) ||
+            part == static_cast<Types::U32>(GeniI2c::Part::S2mpb03))
         {
             return SlaveLayout{ 1u, 1u, 1u, 0xFFu, false };
         }
@@ -995,6 +996,10 @@ namespace
         runtime.slaves[GeniI2c::TOUCH_BUS][0].part = static_cast<Types::U32>(GeniI2c::Part::SynapticsTcm);
 
         SeedAmplifier();
+
+        runtime.slaves[GeniI2c::CAMERA_PMIC_BUS][0].present = 1;
+        runtime.slaves[GeniI2c::CAMERA_PMIC_BUS][0].address = GeniI2c::S2MPB03_ADDRESS;
+        runtime.slaves[GeniI2c::CAMERA_PMIC_BUS][0].part = static_cast<Types::U32>(GeniI2c::Part::S2mpb03);
 #else
         std::memset(runtime.slaves, 0, sizeof(runtime.slaves));
         runtime.slaves[GeniI2c::SECURE_ELEMENT_BUS][0].present = 1;
@@ -1164,7 +1169,8 @@ Types::Status GeniI2c::Initialise(const GeniI2c::Config& config)
         LOG_INFO(Log::Category::Device, "geni-i2c: %s at 0x%llx spi %u%s", GeniI2c::M52_BUSES[bus].name,
                  static_cast<unsigned long long>(config.base[bus]), config.interruptId[bus],
                  bus == GeniI2c::SM5714_USBPD_BUS ? " with the minimal sm5714 pd stub at 0x33"
-                 : bus == GeniI2c::SM5714_MFD_BUS ? " with the sm5714 charger, muic and fuel gauge at 0x49, 0x25 and 0x71" : bus == GeniI2c::TOUCH_BUS ? " with the synaptics s3908 touch controller at 0x4b" : bus == GeniI2c::AMPLIFIER_BUS ? " with the tfa9878 speaker amplifier at 0x34" : ", no modelled slave (nak)");
+                 : bus == GeniI2c::SM5714_MFD_BUS ? " with the sm5714 charger, muic and fuel gauge at 0x49, 0x25 and 0x71" : bus == GeniI2c::TOUCH_BUS ? " with the synaptics s3908 touch controller at 0x4b" : bus == GeniI2c::AMPLIFIER_BUS ? " with the tfa9878 speaker amplifier at 0x34"
+                 : bus == GeniI2c::CAMERA_PMIC_BUS ? " with the s2mpb03 camera regulators at 0x56" : ", no modelled slave (nak)");
     }
 
     return Types::Status::Ok;

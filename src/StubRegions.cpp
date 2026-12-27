@@ -26,9 +26,20 @@ static constexpr Types::U64 LLCC_COMMON_STATUS0_OFFSET = 0x3400CULL;
 static constexpr Types::U32 LLCC_COMMON_STATUS0_VALUE = 0x40000000u;
 #endif
 
-static constexpr Types::U32 CAM_CPAS_CAMERA_VERSION_780 = 0x00070800u;
+#if defined(DM2Q_SOC_YUPIK)
+// Titan 165 v1.0.0: the devicetree's blocks are csid165, vfe165 and jpeg_165, and of the versions cam_cpastop_get_hw_info in the
+// M52's camera.ko accepts, 1.6.5 only goes with CPAS 1.0.0. It refuses the S23's 7.8.0.
+static constexpr Types::U32 CAM_CPAS_CAMERA_VERSION = 0x00010605u;
+#else
+static constexpr Types::U32 CAM_CPAS_CAMERA_VERSION = 0x00070800u;
+#endif
 static constexpr Types::U32 CAM_CPAS_VERSION_100 = 0x10000000u;
+#if defined(DM2Q_SOC_YUPIK)
+// cam_icp_hw_mgr_init: bit 10 is the BPS, bit 12 the first IPE and bit 13 the second, which the M52 does not have.
+static constexpr Types::U32 CAM_CPAS_CAPABILITY_ICP_BPS_IPE = 0x00001401u;
+#else
 static constexpr Types::U32 CAM_CPAS_CAPABILITY_ICP_BPS_IPE = 0x00000C01u;
+#endif
 static constexpr Types::U32 CAM_CPAS_QCHANNEL_ACCEPTED = 0x00000001u;
 
 static constexpr Types::U64 QCE_OFFSET_BIAS = SocMap::QCE_EFFECTIVE_BASE - SocMap::QCE_BASE;
@@ -151,7 +162,7 @@ static constexpr std::array<SeedEntry, LLCC_BASE_SEED_COUNT> LLCC_BASE_SEEDS = B
 
 static const SeedEntry CAM_CPAS_TOP_SEEDS[] =
 {
-    { 0x0ULL, CAM_CPAS_CAMERA_VERSION_780 },
+    { 0x0ULL, CAM_CPAS_CAMERA_VERSION },
     { 0x4ULL, CAM_CPAS_VERSION_100 },
     { 0x8ULL, CAM_CPAS_CAPABILITY_ICP_BPS_IPE },
     { 0x60ULL, CAM_CPAS_QCHANNEL_ACCEPTED },
